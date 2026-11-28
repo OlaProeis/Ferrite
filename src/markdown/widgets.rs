@@ -1123,6 +1123,21 @@ fn table_cell_galley_paint_pos(
     cell_rect.min - galley.rect.min.to_vec2() + egui::vec2(block_shift, 0.0)
 }
 
+/// Extra body height when a cell wraps, so the last line is not covered by the next row.
+fn multiline_table_cell_extra(font_size: f32) -> f32 {
+    (font_size * 0.35).max(4.0)
+}
+
+/// Height to reserve for a painted cell galley, including ink below the logical box.
+fn table_cell_galley_height(galley: &egui::Galley) -> f32 {
+    let logical = galley.size().y.max(0.0);
+    let mesh = galley.mesh_bounds;
+    if !mesh.min.y.is_finite() || !mesh.max.y.is_finite() || mesh.max.y < mesh.min.y {
+        return logical;
+    }
+    logical + (mesh.max.y - galley.rect.max.y).max(0.0)
+}
+
 fn build_table_cell_display_layout_job(
     text: &str,
     font_size: f32,
@@ -3210,24 +3225,41 @@ impl<'a> EditableTable<'a> {
             col_widths
         };
 
-        // Pre-measure row heights at the exact column widths
+        // Pre-measure row heights with the same layout job display mode paints.
+        // Plain proportional layout is shorter than bold / editor-font / inline
+        // code, so the next row's fill was covering the bottom of wrapped lines.
+        let editor_font = self.editor_font.clone().unwrap_or(EditorFont::Inter);
         let row_heights: Vec<f32> = (0..self.data.rows.len())
             .map(|ri| {
                 let mut max_h = line_height;
+                let mut wrapped = false;
+                let text_color = if ri == 0 { colors.heading } else { colors.text };
                 if let Some(row) = self.data.rows.get(ri) {
                     for ci in 0..num_cols {
                         if let Some(cell) = row.get(ci) {
                             let cw = col_widths.get(ci).copied().unwrap_or(100.0);
                             let wrap_w = (cw - cell_h_pad * 2.0).max(20.0);
-                            let galley = ui.fonts_mut(|f| {
-                                f.layout(
-                                    cell.text.clone(),
-                                    FontId::proportional(self.font_size),
-                                    egui::Color32::PLACEHOLDER,
-                                    wrap_w,
-                                )
-                            });
-                            max_h = max_h.max(galley.size().y);
+                            let column_alignment = self
+                                .data
+                                .alignments
+                                .get(ci)
+                                .copied()
+                                .unwrap_or(TableAlignment::None);
+                            let job = build_table_cell_display_layout_job(
+                                &cell.text,
+                                self.font_size,
+                                &editor_font,
+                                text_color,
+                                colors.code_bg,
+                                wrap_w,
+                                ri == 0,
+                                column_alignment,
+                            );
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            if galley.rows.len() > 1 {
+                                wrapped = true;
+                            }
+                            max_h = max_h.max(table_cell_galley_height(&galley));
                             let math_on = ui.ctx().data(|data| {
                                 data.get_temp::<bool>(crate::markdown::math::render_math_temp_id())
                                     .unwrap_or(true)
@@ -3243,6 +3275,9 @@ impl<'a> EditableTable<'a> {
                             }
                         }
                     }
+                }
+                if wrapped {
+                    max_h += multiline_table_cell_extra(self.font_size);
                 }
                 max_h + cell_v_pad * 2.0
             })
@@ -3324,6 +3359,10 @@ impl<'a> EditableTable<'a> {
                                 |ui| {
                                     ui.set_min_width(cw);
                                     ui.set_max_width(cw);
+                                    // `allocate_ui_with_layout` keeps only the content height.
+                                    // Without this, the reserved bottom pad is dropped and the
+                                    // next row's fill covers the last wrapped line.
+                                    ui.set_min_height(row_h);
 
                                     ui.add_space(cell_v_pad);
                                     ui.horizontal(|ui| {
@@ -3597,6 +3636,7 @@ impl<'a> EditableTable<'a> {
                                             }
                                         }
                                     });
+                                    ui.add_space(cell_v_pad);
                                 },
                             );
                         }
@@ -3604,6 +3644,13 @@ impl<'a> EditableTable<'a> {
 
                     // Track table vertical extent for resize handles
                     let actual_rect = row_response.response.rect;
+                    #[cfg(test)]
+                    ui.memory_mut(|mem| {
+                        mem.data.insert_temp(
+                            table_id.with("allocated_row_h").with(row_idx),
+                            actual_rect.height(),
+                        );
+                    });
                     if row_idx == 0 {
                         table_top_y = actual_rect.min.y;
                     }
@@ -7999,6 +8046,89 @@ mod tests {
         assert_eq!(
             table_cell_block_align_shift(200.0, 200.0, TableAlignment::Center),
             0.0
+        );
+    }
+
+    #[test]
+    fn multiline_table_cell_extra_is_a_small_fraction_of_the_font() {
+        assert_eq!(multiline_table_cell_extra(10.0), 4.0);
+        assert!((multiline_table_cell_extra(20.0) - 7.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn wrapped_table_row_keeps_last_line_clear_of_the_next_row() {
+        let ctx = egui::Context::default();
+        crate::fonts::setup_fonts_lazy(&ctx);
+        let font_size = 14.0;
+        let text = "Borderless Win32 window, tray, hotkey, autostart, GDI present, glyph raster, log, single-instance mutex.";
+        let max_width = 280.0;
+        let table_id = egui::Id::new("wrapped-row-height");
+
+        let mut allocated = 0.0_f32;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw, |ctx| {
+            egui::CentralPanel::default().show_inside(ctx, |ui| {
+                let mut data = TableData::new(1, 1);
+                data.rows[0][0].text = text.to_string();
+                EditableTable::new(&mut data)
+                    .font_size(font_size)
+                    .max_width(max_width)
+                    .with_controls(false)
+                    .with_alignment_controls(false)
+                    .editor_font(EditorFont::Inter)
+                    .id(table_id)
+                    .show(ui);
+                allocated = ui
+                    .memory(|mem| {
+                        mem.data
+                            .get_temp(table_id.with("allocated_row_h").with(0usize))
+                    })
+                    .unwrap_or(0.0);
+            });
+        });
+
+        // Single column fills `max_width` minus the frame's horizontal margin.
+        let table_width = (max_width - 8.0).max(40.0);
+        let wrap_w = (table_width - 16.0).max(20.0);
+        let mut galley_h = 0.0;
+        let mut rows = 0usize;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show_inside(ctx, |ui| {
+                let colors = WidgetColors::resolved(ui, Theme::System);
+                let job = build_table_cell_display_layout_job(
+                    text,
+                    font_size,
+                    &EditorFont::Inter,
+                    colors.heading,
+                    colors.code_bg,
+                    wrap_w,
+                    true,
+                    TableAlignment::None,
+                );
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                rows = galley.rows.len();
+                galley_h = table_cell_galley_height(&galley);
+            });
+        });
+
+        assert!(
+            rows > 1,
+            "fixture must wrap, got {rows} rows at wrap {wrap_w}"
+        );
+        let expected = galley_h + multiline_table_cell_extra(font_size) + 12.0;
+        assert!(
+            allocated + 1.0 >= expected,
+            "allocated row {allocated} < expected {expected} (galley {galley_h}, rows {rows})"
+        );
+        assert!(
+            allocated <= expected + font_size,
+            "allocated row {allocated} is much taller than expected {expected}"
         );
     }
 
