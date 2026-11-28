@@ -2,7 +2,7 @@
 
 Measured 2026-11-28 against Ferrite 0.3.1 (`Cargo.toml`, `Cargo.lock`, `src/`, `build.rs`). There was no earlier crate-by-crate audit in `docs/`. Related notes that already exist: `G:\DEV\FrameWork\docs\ferro-packs.md` (editor and Mermaid are planned extractions of our code; egui stays until `ferrowinui` is mature), `docs/ai-workflow/prompts/serde-yaml-replacement.md` (done: `serde_norway`), `docs/ai-workflow/prompts/notify-8-upgrade.md`, and `docs/technical/planning/pdf-export-pipeline.md` (why `hayro` / `krilla`).
 
-This is a decision record. It does not change `Cargo.toml`.
+This is a decision record. It does not change `Cargo.toml`. The first implementation slice is [`prd-dependency-cuts.md`](../ai-workflow/prds/prd-dependency-cuts.md): delete `krilla-svg` and `poll-promise`, turn off comrak's default features, and replace `palette`, `open`, `dirs`, `sys-locale`, `ctrlc`, `env_logger`, `clap`, and `font-kit`.
 
 ## What was counted
 

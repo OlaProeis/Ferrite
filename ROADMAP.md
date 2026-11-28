@@ -165,15 +165,15 @@ One crate per branch, before the v0.3.2 tag. `serde_yaml` → `serde_norway` 0.9
 
 #### Fewer third-party crates
 
-Not part of the current 0.3.2 wave. A Windows build compiles about 541 crates. This list is the order from the 2026-11-28 audit, so the cheap cuts happen before anyone rewrites a stack. One change per branch, same rule as the bumps above. Assessment: [`dependency-replacement-assessment.md`](docs/technical/planning/dependency-replacement-assessment.md). The shared crate repo is [`ferro-packs.md`](../FrameWork/docs/ferro-packs.md): `ferrowinbase` / `ferrowinui` stay Windows tray kits, and Ferrite does not move off egui until that UI has stopped moving.
+Not part of the current 0.3.2 wave. A Windows build compiles about 541 crates. **PRD:** [`prd-dependency-cuts.md`](docs/ai-workflow/prds/prd-dependency-cuts.md). That PRD is the deletions plus `palette`, `font-kit`, `open`, `clap`, `env_logger`, `sys-locale`, `ctrlc`, and `dirs`. Assessment: [`dependency-replacement-assessment.md`](docs/technical/planning/dependency-replacement-assessment.md). The shared crate repo is [`ferro-packs.md`](../FrameWork/docs/ferro-packs.md): `ferrowinbase` / `ferrowinui` stay Windows tray kits, and Ferrite does not move off egui until that UI has stopped moving.
 
 - [ ] **`krilla-svg` off the default build** — Nothing in `src/` calls it, and it still compiles `resvg` and `usvg`. PDF Phase 4 puts it back for vector Mermaid. See [`pdf-export.md`](docs/technical/viewers/pdf-export.md) and [`pdf-export-pipeline.md`](docs/technical/planning/pdf-export-pipeline.md).
 - [ ] **Delete `poll-promise`** — Optional, unused. `tokio` stays behind `async-workers`, which is off.
-- [ ] **`comrak` `default-features = false`** — Drops the CLI and comrak's private syntect edge. The parser and `SyntaxHighlighterAdapter` stay. Do this on its own branch, separate from the 1.0 bump.
-- [ ] **syntect and two-face on fancy-regex** — After comrak stops forcing `regex-onig`, drop Oniguruma. Compare PowerShell and TypeScript highlighting before calling it done.
-- [ ] **Small owned helpers** — `palette` (CSV rainbow), `open`, `sys-locale`, `env_logger`, then `clap` once comrak no longer pulls it. `log` stays.
-- [ ] **Replace `font-kit`** — Family list plus family name → font bytes, Windows first, using the `windows` crate already in the tree.
-- [ ] **`git2` → `git` porcelain** — Only if removing `libgit2-sys` is worth the status edge cases. `src/vcs/git.rs` is the whole slice.
+- [ ] **`comrak` `default-features = false`** — Required so `clap` leaves the tree. Drops the CLI and comrak's private syntect edge. The parser and `SyntaxHighlighterAdapter` stay. Separate from the 1.0 bump.
+- [ ] **syntect and two-face on fancy-regex** — Not in the PRD. After comrak stops forcing `regex-onig`, drop Oniguruma. Compare PowerShell and TypeScript highlighting before calling it done.
+- [ ] **Replace `palette`, `open`, `dirs`, `sys-locale`, `ctrlc`, `env_logger`, and `clap`** — In-tree helpers. `log` stays. Spec: [`prd-dependency-cuts.md`](docs/ai-workflow/prds/prd-dependency-cuts.md) §5.3–§5.9.
+- [ ] **Replace `font-kit`** — Family list plus family name → font bytes. Last task in the PRD. Spec: §5.10.
+- [ ] **`git2` → `git` porcelain** — Not in the PRD. Only if removing `libgit2-sys` is worth the status edge cases. `src/vcs/git.rs` is the whole slice.
 
 Extracting the editor and Mermaid crates does not shrink this tree. Those crates still sit on egui, and the editor still sits on ropey and harfrust. See the sections below.
 

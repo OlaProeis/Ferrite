@@ -117,6 +117,7 @@
 - `ai-workflow/prds/prd-v0.3.2-large-file-memory-step3.md` — v0.3.2, implemented 2026-11-19: large files skip the full-string fold and outline scans, snippet checks read the caret line, and the open path purges mimalloc once. Release commit for the 86 MB CSV is about 211 MB private (about 184 MB working set) about 10 seconds after launch, roughly 90 MB above an empty window.
 - `ai-workflow/prds/prd-v0.3.2-math-preview.md` — v0.3.2: preview `$...$` / `$$...$$` via pulldown-latex and formulary (#191). Source stays LaTeX. No TeX engine, no PDF math.
 - `ai-workflow/prds/prd-local-graph.md` — Local graph (v0.3.3 candidate): concentric neighborhood of the active note from the backlink index; global vault graph is a capped follow-up.
+- `ai-workflow/prds/prd-dependency-cuts.md` — Drop `krilla-svg` and `poll-promise`, turn off comrak's default features, and replace `palette`, `open`, `dirs`, `sys-locale`, `ctrlc`, `env_logger`, `clap`, and `font-kit` with in-tree helpers.
 - `ai-workflow/prds/prd-task-board.md` — Task board: Hub tasks as To do / Doing / Done columns, saved as `.ferrite/tasks.md`; drag checks the box.
 
 ## Release QA (v0.3.1)
