@@ -7,7 +7,7 @@
 use super::types::HeadingNavRequest;
 use super::FerriteApp;
 use crate::config::{ShortcutCommand, Theme, ViewMode};
-use crate::editor::{extract_outline_for_file, DocumentOutline, DocumentStats, OutlineType};
+use crate::editor::{outline_for_tab, DocumentOutline};
 use crate::state::{BacklinkIndex, FileType, SpecialTabKind, TabKind};
 use eframe::egui;
 use log::{debug, info};
@@ -314,7 +314,7 @@ impl FerriteApp {
                 if let Some(restored_cursor) = tab.undo() {
                     tab.pending_scroll_offset = Some(current_scroll);
                     tab.needs_focus = true;
-                    let char_count = tab.content.chars().count();
+                    let char_count = tab.document().len();
                     tab.pending_cursor_restore = Some(restored_cursor.min(char_count));
                     let time = self.get_app_time();
                     self.state.show_toast(
@@ -351,7 +351,7 @@ impl FerriteApp {
                 if let Some(restored_cursor) = tab.redo() {
                     tab.pending_scroll_offset = Some(current_scroll);
                     tab.needs_focus = true;
-                    let char_count = tab.content.chars().count();
+                    let char_count = tab.document().len();
                     tab.pending_cursor_restore = Some(restored_cursor.min(char_count));
                     let time = self.get_app_time();
                     self.state.show_toast(
@@ -666,7 +666,7 @@ impl FerriteApp {
         // Find the byte range for the target line, then convert to character offsets
         // for the transient highlight (which expects char offsets, not byte offsets).
         let char_range = if let Some(tab) = self.state.active_tab() {
-            let content = &tab.content;
+            let content = &tab.materialize_text();
 
             // Find the byte range for the target line (nav.line is 1-indexed)
             if let Some((byte_start, byte_end)) =
@@ -739,18 +739,18 @@ impl FerriteApp {
                 .wrapping_mul(31)
                 .wrapping_add(path_hash);
 
-            // Only regenerate if content or path changed
+            // Only regenerate if content or path changed.
+            // Large files walk rope lines (or skip the body) and do not
+            // materialize a document String.
             if change_key != self.last_outline_content_hash {
-                // Use file-type aware outline extraction
-                self.cached_outline = extract_outline_for_file(&tab.content, tab.path.as_deref());
-
-                // Calculate document stats for markdown files
-                if matches!(self.cached_outline.outline_type, OutlineType::Markdown) {
-                    self.cached_doc_stats = Some(DocumentStats::from_text(&tab.content));
-                } else {
-                    self.cached_doc_stats = None;
-                }
-
+                let (outline, stats) = outline_for_tab(
+                    tab.document(),
+                    tab.file_type(),
+                    tab.path.as_deref(),
+                    tab.is_memory_large(),
+                );
+                self.cached_outline = outline;
+                self.cached_doc_stats = stats;
                 self.last_outline_content_hash = change_key;
             }
         } else {

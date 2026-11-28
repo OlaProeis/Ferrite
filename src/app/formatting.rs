@@ -56,7 +56,7 @@ impl FerriteApp {
             // Sync result back to TabState if FerriteEditor was used
             if let Some(Some((content, cursor_pos, selection))) = ferrite_result {
                 if let Some(tab) = self.state.active_tab_mut() {
-                    tab.content = content;
+                    let _ = tab.install_text(content);
                     tab.notify_external_content_change();
                     tab.cursor_position = cursor_pos;
                     tab.selection = selection;
@@ -72,7 +72,7 @@ impl FerriteApp {
 
         // Fallback: Use TabState-based formatting (legacy path)
         if let Some(tab) = self.state.active_tab_mut() {
-            let content = tab.content.clone();
+            let content = tab.materialize_text();
 
             // Use actual selection if available, otherwise use cursor position
             let selection = if let Some((start, end)) = tab.selection {
@@ -159,7 +159,7 @@ impl FerriteApp {
                 // Sync result back to TabState
                 if let Some(Some((content, cursor_pos, selection))) = ferrite_result {
                     if let Some(tab) = self.state.active_tab_mut() {
-                        tab.content = content;
+                        let _ = tab.install_text(content);
                         tab.notify_external_content_change();
                         tab.cursor_position = cursor_pos;
                         tab.selection = selection;
@@ -202,7 +202,7 @@ impl FerriteApp {
                 Some(t) => t,
                 None => return,
             };
-            (tab.content.clone(), tab.cursor_position)
+            (tab.materialize_text(), tab.cursor_position)
         };
 
         // Get cursor position as character index for insertion point
@@ -263,7 +263,7 @@ impl FerriteApp {
             return;
         }
 
-        let content = tab.content.clone();
+        let content = tab.materialize_text();
 
         // Convert FileType to StructuredFileType
         let structured_type = match file_type {
@@ -280,9 +280,9 @@ impl FerriteApp {
                     Ok(formatted) => {
                         // Update the tab content
                         if let Some(tab) = self.state.active_tab_mut() {
-                            let old_content = tab.content.clone();
+                            let old_content = tab.materialize_text();
                             let old_cursor = tab.cursors.primary().head;
-                            tab.content = formatted;
+                            tab.stage_document_text(formatted);
                             tab.record_edit(old_content, old_cursor);
                         }
                         let time = self.get_app_time();
@@ -342,7 +342,7 @@ impl FerriteApp {
             return;
         }
 
-        let content = tab.content.clone();
+        let content = tab.materialize_text();
 
         // Convert FileType to StructuredFileType
         let structured_type = match file_type {

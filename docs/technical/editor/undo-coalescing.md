@@ -33,16 +33,16 @@ These kinds break before they record: `Newline`, `Delete`, `CursorJump`, `Select
 
 Redo replays the merged group as one step.
 
-## Raw editor path (external snapshot)
+## Raw editor path
 
-Raw mode does not record inside `FerriteEditor`; each dirty frame syncs rope → `Tab.content` and records via snapshot diff.
+Raw edits are journaled on the editor rope. A dirty frame calls `Tab::record_large_raw_edit`, which stores those `EditOperation`s through `record_with_meta`, so a typing run still coalesces. It does not copy the document into a `String`. A small-file anomalous shrink can still snapshot once.
 
 | Step | Location |
 |------|----------|
-| Pre-edit baseline | `EditorWidget` → `Tab::prepare_undo_snapshot_hashed()` |
-| Edit kind + monotonic time | `FerriteEditor::note_external_undo_edit` / `take_external_undo_recording` (per-frame insert/delete/paste/format/find-replace/Tab) |
-| Record with coalescing | `Tab::record_external_edit_from_snapshot_coalesced` → `EditHistory::record_with_meta` |
-| Non-coalesced external | `Tab::record_external_edit_from_snapshot` (tree viewer, etc.) → `record_operations` |
+| Journal | `TextBuffer` insert/remove while the raw editor is showing |
+| Edit kind + monotonic time | `FerriteEditor::note_external_undo_edit` / `take_external_undo_recording` (insert/delete/paste/format/find-replace/Tab) |
+| Record with coalescing | `Tab::record_large_raw_edit` → `EditHistory::record_with_meta` |
+| Non-coalesced external | `Tab::record_external_edit_from_snapshot` (tree viewer and other non-raw callers) → `record_operations` |
 
 **Boundaries** (call `Tab::break_undo_group` / `EditHistory::break_group`):
 

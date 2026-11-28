@@ -39,7 +39,7 @@ impl FerriteApp {
         let current_line = tab.cursor_position.0 + 1;
 
         // Calculate total line count (ropey line breaks, matches raw editor)
-        let max_line = rope_line_count(&tab.content).max(1);
+        let max_line = rope_line_count(&tab.materialize_text()).max(1);
 
         // Open the Go to Line dialog
         self.state.ui.go_to_line_dialog =
@@ -56,7 +56,7 @@ impl FerriteApp {
         // Calculate the character index for the start of the target line
         // target_line is 1-indexed
         let line_index = target_line.saturating_sub(1);
-        let char_index = rope_char_index_at_line_start(&tab.content, line_index);
+        let char_index = rope_char_index_at_line_start(&tab.materialize_text(), line_index);
 
         // Update cursor position to the start of the target line
         tab.cursors
@@ -86,7 +86,7 @@ impl FerriteApp {
         };
 
         // Save state for undo
-        let old_content = tab.content.clone();
+        let old_content = tab.materialize_text();
         let old_cursor = tab.cursors.primary().head;
 
         // Use cursor_position (line, col) which is reliably synced from FerriteEditor
@@ -95,7 +95,8 @@ impl FerriteApp {
         let eol_len = ending.byte_len();
 
         // Split into lines for manipulation (preserves trailing-empty segment)
-        let lines = LineEnding::split_lines(&tab.content);
+        let text = tab.materialize_text();
+        let lines = LineEnding::split_lines(&text);
 
         // Bounds check
         if current_line_num >= lines.len() {
@@ -128,7 +129,7 @@ impl FerriteApp {
             .min(new_content.chars().count());
 
         // Apply changes
-        tab.content = new_content;
+        tab.stage_document_text(new_content);
 
         // Use pending_cursor_restore to ensure the cursor position is applied
         tab.pending_cursor_restore = Some(new_cursor_char);
@@ -157,14 +158,16 @@ impl FerriteApp {
         };
 
         // Save state for undo
-        let old_content = tab.content.clone();
+        let old_content = tab.materialize_text();
         let old_cursor = tab.cursors.primary().head;
 
         // Get cursor position - cursor_position gives (line, column) directly
         let (current_line_num, cursor_col) = tab.cursor_position;
         let ending = tab.line_ending;
         let eol_len = ending.byte_len();
-        let total_lines = LineEnding::split_lines(&tab.content).len().max(1);
+        let total_lines = LineEnding::split_lines(&tab.materialize_text())
+            .len()
+            .max(1);
 
         // Check boundaries
         if direction < 0 && current_line_num == 0 {
@@ -175,7 +178,8 @@ impl FerriteApp {
         }
 
         // Split into lines for manipulation
-        let lines = LineEnding::split_lines(&tab.content);
+        let text = tab.materialize_text();
+        let lines = LineEnding::split_lines(&text);
         let mut new_lines = lines.clone();
 
         // Perform the swap
@@ -208,7 +212,7 @@ impl FerriteApp {
         );
 
         // Apply changes
-        tab.content = new_content;
+        tab.stage_document_text(new_content);
 
         // Use pending_cursor_restore to ensure the cursor position is applied
         // This is necessary because egui's TextEdit has its own cursor state
@@ -252,23 +256,26 @@ impl FerriteApp {
         };
 
         // Save state for undo
-        let old_content = tab.content.clone();
+        let old_content = tab.materialize_text();
         let old_cursor = tab.cursors.primary().head;
 
         // Get cursor position - cursor_position gives (line, column) directly
         let (current_line_num, cursor_col) = tab.cursor_position;
         let ending = tab.line_ending;
         let eol_len = ending.byte_len();
-        let total_lines = LineEnding::split_lines(&tab.content).len().max(1);
+        let total_lines = LineEnding::split_lines(&tab.materialize_text())
+            .len()
+            .max(1);
 
         // Can't delete if document is empty or has only one empty line
-        if tab.content.is_empty() {
+        if tab.text_is_empty() {
             debug!("Delete line: skipping, document is empty");
             return;
         }
 
         // Split into lines for manipulation
-        let lines = LineEnding::split_lines(&tab.content);
+        let text = tab.materialize_text();
+        let lines = LineEnding::split_lines(&text);
         let mut new_lines: Vec<&str> = Vec::with_capacity(lines.len().saturating_sub(1));
 
         // Remove the current line
@@ -308,7 +315,7 @@ impl FerriteApp {
         );
 
         // Apply changes
-        tab.content = new_content;
+        tab.stage_document_text(new_content);
 
         // Use pending_cursor_restore to ensure the cursor position is applied
         tab.pending_cursor_restore = Some(new_cursor_char);
@@ -362,18 +369,19 @@ mod tests {
     #[test]
     fn duplicate_line_increments_content_version_and_refreshes_line_stats() {
         let mut tab = Tab::new(0);
-        tab.content = "a\nb\nc".to_string();
+        let _ = tab.install_text("a\nb\nc".to_string());
         tab.cursor_position = (1, 0);
         tab.cursors.set_single(Selection::cursor(2));
 
-        let old_content = tab.content.clone();
+        let old_content = tab.materialize_text();
         let version_before = tab.content_version();
         let stale_stats = tab.text_stats();
         assert_eq!(stale_stats.lines, 3);
 
         let (current_line_num, _) = tab.cursor_position;
         let ending = tab.line_ending;
-        let lines = LineEnding::split_lines(&tab.content);
+        let text = tab.materialize_text();
+        let lines = LineEnding::split_lines(&text);
         let line_content_owned = lines[current_line_num].to_string();
         let mut new_lines: Vec<&str> = Vec::with_capacity(lines.len() + 1);
         for (i, line) in lines.iter().enumerate() {
@@ -382,7 +390,7 @@ mod tests {
                 new_lines.push(&line_content_owned);
             }
         }
-        tab.content = ending.join_lines(&new_lines);
+        tab.stage_document_text(ending.join_lines(&new_lines));
         tab.record_edit(old_content, 0);
 
         assert_eq!(tab.content_version(), version_before + 1);

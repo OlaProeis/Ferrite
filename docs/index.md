@@ -38,9 +38,11 @@
 - `technical/editor/search-in-files-offsets.md` — Search-in-Files char vs byte offset contract (#178); regex literal search on original line; CRLF-safe document offsets; whole-word UTF-8 advance in find/replace.
 - `technical/editor/unicode-casefold-literal-search.md` — ISS-44: per-char `fold_char` / `find_all_case_insensitive` in `util/casefold.rs` for literal Find/Replace and Search-in-Files (İ↔i); ß≠ss; regex mode unchanged.
 - `technical/editor/indent-selection.md` — Raw Tab/Shift+Tab block indent/outdent (#177, ISS-51, ISS-67); any non-empty range (single- or multi-line) indents its lines instead of replacing text; outdent strips one leading `\t` before spaces; soft/hard insert from settings; multi-cursor; rendered list Tab not implemented (ISS-71).
-- `technical/editor/undo-coalescing.md` — Typing-run undo merge via `record_with_meta` (700 ms); raw editor via `record_external_edit_from_snapshot_coalesced`; focus/mode/caret-jump breaks; Split/Rendered fenced code blocks are one group on Done or focus-out.
+- `technical/editor/undo-coalescing.md` — Typing-run undo merge via `record_with_meta` (700 ms); raw edits journal into `record_large_raw_edit` (no document `String`); focus/mode/caret-jump breaks; Split/Rendered fenced code blocks are one group on Done or focus-out.
+- `technical/editor/architecture.md` — Rope is the only resident document. Large-file budget measured 2026-11-19: the 86 MB CSV sits at about 184 MB working set / 211 MB private about 10 seconds after launch, about 90 MB above an empty window. Not 1× the file.
 - `technical/editor/auto-close-brackets.md` — Auto-pair, wrap, and skip-over; type-through and backtick/quote-run guards via `should_insert_auto_closer`; mermaid-fence and parenthesis caret regression tests.
 - `technical/editor/ferrite-editor.md` — FerriteEditor widget architecture and input; Raw Enter is plain newline only—no list-marker continuation (ISS-49/STAT-3; Rendered uses `split_list_item`).
+- `technical/editor/word-wrap.md` — Raw word wrap; Up/Down follow galley rows and keep a pixel column across short rows.
 - `technical/editor/ferrite-editor-storage-checkout.md` — ISS-36: per-tab `Option<FerriteEditor>` slot (no `mem::replace` placeholder); `get_ferrite_editor_mut` returns `None` while checked out for `EditorWidget::show`.
 - `technical/editor/anomalous-buffer-shrink-undo.md` — ISS-36: classify large one-frame buffer shrinks; error log + dedicated undo groups (`record_anomalous_buffer_shrink_groups`) so one Ctrl+Z restores pre-frame text; never blocks the edit.
 - `technical/editor/primary-selection-paste.md` — Linux X11/Wayland primary selection (#183); 150 ms debounced publish; raw-editor middle-click paste; Linux-only setting.
@@ -105,14 +107,17 @@
 
 ## Plans
 
-- `v0.3.2-plan.md` — v0.3.2 order and model split. Math preview, `notify` 8.2.2, and the `serde_norway` swap landed 2026-11-18. Wave 1 left is large-file memory and the 0.3.1 cosmetic bundle.
+- `technical/planning/dependency-replacement-assessment.md` — Direct-crate audit: what Ferrite calls, what leaves the tree if a crate goes, and which ones are worth owning.
+- `v0.3.2-plan.md` — v0.3.2 order and model split. Math preview, `notify` 8.2.2, and the `serde_norway` swap landed 2026-11-18. Large-file steps 1–3 landed 2026-11-19. The 86 MB CSV sits at about 211 MB private about 10 seconds after launch (about 90 MB of commit for the rope). Wave 1 left after that is the 0.3.1 cosmetic bundle.
 
 ## Feature PRDs
 
-- `ai-workflow/prds/prd-v0.3.2-large-file-memory-step1.md` — v0.3.2: large raw files stop keeping an undo snapshot and stop `to_string()`-ing the rope on open. Leaves two copies (string + rope).
-- `ai-workflow/prds/prd-v0.3.2-large-file-memory-step2.md` — v0.3.2: the rope is the only resident document. Full strings exist for save/export only. Target ~100–130 MB of buffer for an 80 MB file, not 1×.
+- `ai-workflow/prds/prd-v0.3.2-large-file-memory-step1.md` — v0.3.2, implemented: large raw files stop keeping an undo snapshot and stop `to_string()`-ing the rope on open. Step 2 removed the remaining string. The commit-size number is in step 3.
+- `ai-workflow/prds/prd-v0.3.2-large-file-memory-step2.md` — v0.3.2, implemented 2026-11-19: `Tab.document` is the only resident copy. A full string exists for save, export, or a scoped copy. The commit-size number is in step 3.
+- `ai-workflow/prds/prd-v0.3.2-large-file-memory-step3.md` — v0.3.2, implemented 2026-11-19: large files skip the full-string fold and outline scans, snippet checks read the caret line, and the open path purges mimalloc once. Release commit for the 86 MB CSV is about 211 MB private (about 184 MB working set) about 10 seconds after launch, roughly 90 MB above an empty window.
 - `ai-workflow/prds/prd-v0.3.2-math-preview.md` — v0.3.2: preview `$...$` / `$$...$$` via pulldown-latex and formulary (#191). Source stays LaTeX. No TeX engine, no PDF math.
 - `ai-workflow/prds/prd-local-graph.md` — Local graph (v0.3.3 candidate): concentric neighborhood of the active note from the backlink index; global vault graph is a capped follow-up.
+- `ai-workflow/prds/prd-task-board.md` — Task board: Hub tasks as To do / Doing / Done columns, saved as `.ferrite/tasks.md`; drag checks the box.
 
 ## Release QA (v0.3.1)
 

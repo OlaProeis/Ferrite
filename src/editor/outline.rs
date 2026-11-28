@@ -349,216 +349,213 @@ impl DocumentOutline {
 /// # Returns
 ///
 /// A `DocumentOutline` containing all extracted items.
-pub fn extract_outline(text: &str) -> DocumentOutline {
-    let mut items = Vec::new();
+#[derive(Default)]
+struct OutlineScan {
+    items: Vec<OutlineItem>,
+    in_code_block: bool,
+    code_block_start_line: Option<usize>,
+    code_block_start_offset: Option<usize>,
+    code_block_is_mermaid: bool,
+    in_blockquote: bool,
+    blockquote_start_line: Option<usize>,
+    blockquote_start_offset: Option<usize>,
+    in_table: bool,
+    table_start_line: Option<usize>,
+    table_start_offset: Option<usize>,
+}
 
-    // Build a map of line number (0-indexed) to character offset
-    // This is more accurate than reconstructing offsets from lines() iteration
-    let line_offsets: Vec<usize> = {
-        let mut offsets = vec![0]; // Line 0 starts at char 0
-        for (i, ch) in text.chars().enumerate() {
-            if ch == '\n' {
-                offsets.push(i + 1); // Next line starts after the \n
-            }
-        }
-        offsets
-    };
-
-    // State tracking
-    let mut in_code_block = false;
-    let mut code_block_start_line: Option<usize> = None;
-    let mut code_block_start_offset: Option<usize> = None;
-    let mut code_block_is_mermaid = false;
-    let mut in_blockquote = false;
-    let mut blockquote_start_line: Option<usize> = None;
-    let mut blockquote_start_offset: Option<usize> = None;
-    let mut in_table = false;
-    let mut table_start_line: Option<usize> = None;
-    let mut table_start_offset: Option<usize> = None;
-
-    for (line_idx, line) in text.lines().enumerate() {
-        let line_num = line_idx + 1; // 1-indexed
+impl OutlineScan {
+    fn push_line(&mut self, line_num: usize, line: &str, char_offset: usize) {
         let trimmed = line.trim();
 
-        // Get the character offset for this line from our pre-built map
-        let char_offset = line_offsets.get(line_idx).copied().unwrap_or(0);
-
-        // Handle code block boundaries
         if trimmed.starts_with("```") {
-            if !in_code_block {
-                // Starting a code block
-                in_code_block = true;
-                code_block_start_line = Some(line_num);
-                code_block_start_offset = Some(char_offset);
+            if !self.in_code_block {
+                self.in_code_block = true;
+                self.code_block_start_line = Some(line_num);
+                self.code_block_start_offset = Some(char_offset);
 
-                // Check if it's a Mermaid diagram
                 let lang = trimmed.trim_start_matches('`').trim();
-                code_block_is_mermaid = lang.eq_ignore_ascii_case("mermaid");
+                self.code_block_is_mermaid = lang.eq_ignore_ascii_case("mermaid");
             } else {
                 // Ending a code block - add the item
                 if let (Some(start_line), Some(start_offset)) =
-                    (code_block_start_line, code_block_start_offset)
+                    (self.code_block_start_line, self.code_block_start_offset)
                 {
-                    let content_type = if code_block_is_mermaid {
+                    let content_type = if self.code_block_is_mermaid {
                         ContentType::MermaidDiagram
                     } else {
                         ContentType::CodeBlock
                     };
 
                     // Generate a title from the code block
-                    let title = if code_block_is_mermaid {
+                    let title = if self.code_block_is_mermaid {
                         "Mermaid diagram".to_string()
                     } else {
                         format!("Code block (line {})", start_line)
                     };
 
-                    items.push(OutlineItem::new_content(
+                    self.items.push(OutlineItem::new_content(
                         content_type,
                         title,
                         start_line,
                         start_offset,
-                        items.len(),
+                        self.items.len(),
                     ));
                 }
 
-                in_code_block = false;
-                code_block_start_line = None;
-                code_block_start_offset = None;
-                code_block_is_mermaid = false;
+                self.in_code_block = false;
+                self.code_block_start_line = None;
+                self.code_block_start_offset = None;
+                self.code_block_is_mermaid = false;
             }
-        } else if !in_code_block {
+        } else if !self.in_code_block {
             // Only process other content when not in a code block
 
             // Check for ATX-style headings: # Heading
             if let Some(heading) = parse_atx_heading(line) {
-                // End any active blockquote or table
                 finalize_blockquote(
-                    &mut items,
-                    &mut in_blockquote,
-                    &mut blockquote_start_line,
-                    &mut blockquote_start_offset,
+                    &mut self.items,
+                    &mut self.in_blockquote,
+                    &mut self.blockquote_start_line,
+                    &mut self.blockquote_start_offset,
                 );
                 finalize_table(
-                    &mut items,
-                    &mut in_table,
-                    &mut table_start_line,
-                    &mut table_start_offset,
+                    &mut self.items,
+                    &mut self.in_table,
+                    &mut self.table_start_line,
+                    &mut self.table_start_offset,
                 );
 
-                items.push(OutlineItem::new(
+                self.items.push(OutlineItem::new(
                     heading.0,
                     heading.1,
                     line_num,
                     char_offset,
-                    items.len(),
+                    self.items.len(),
                 ));
-            }
-            // Check for images: ![alt](url)
-            else if let Some(image_title) = parse_image(trimmed) {
-                // End any active blockquote or table
+            } else if let Some(image_title) = parse_image(trimmed) {
                 finalize_blockquote(
-                    &mut items,
-                    &mut in_blockquote,
-                    &mut blockquote_start_line,
-                    &mut blockquote_start_offset,
+                    &mut self.items,
+                    &mut self.in_blockquote,
+                    &mut self.blockquote_start_line,
+                    &mut self.blockquote_start_offset,
                 );
                 finalize_table(
-                    &mut items,
-                    &mut in_table,
-                    &mut table_start_line,
-                    &mut table_start_offset,
+                    &mut self.items,
+                    &mut self.in_table,
+                    &mut self.table_start_line,
+                    &mut self.table_start_offset,
                 );
 
-                items.push(OutlineItem::new_content(
+                self.items.push(OutlineItem::new_content(
                     ContentType::Image,
                     image_title,
                     line_num,
                     char_offset,
-                    items.len(),
+                    self.items.len(),
                 ));
-            }
-            // Check for tables: lines starting with |
-            else if is_table_line(trimmed) {
-                if !in_table {
-                    // Start of a new table
-                    in_table = true;
-                    table_start_line = Some(line_num);
-                    table_start_offset = Some(char_offset);
+            } else if is_table_line(trimmed) {
+                if !self.in_table {
+                    self.in_table = true;
+                    self.table_start_line = Some(line_num);
+                    self.table_start_offset = Some(char_offset);
                 }
-                // If already in table, continue
-            }
-            // Check for blockquotes: > text
-            else if trimmed.starts_with('>') {
-                // End any active table
+            } else if trimmed.starts_with('>') {
                 finalize_table(
-                    &mut items,
-                    &mut in_table,
-                    &mut table_start_line,
-                    &mut table_start_offset,
+                    &mut self.items,
+                    &mut self.in_table,
+                    &mut self.table_start_line,
+                    &mut self.table_start_offset,
                 );
 
-                if !in_blockquote {
-                    // Start of a new blockquote
-                    in_blockquote = true;
-                    blockquote_start_line = Some(line_num);
-                    blockquote_start_offset = Some(char_offset);
+                if !self.in_blockquote {
+                    self.in_blockquote = true;
+                    self.blockquote_start_line = Some(line_num);
+                    self.blockquote_start_offset = Some(char_offset);
                 }
-                // If already in blockquote, continue
-            }
-            // Handle end of continuous content blocks
-            else {
-                // End active blockquote if we're not in one
-                if in_blockquote && !trimmed.is_empty() {
+            } else {
+                if self.in_blockquote && !trimmed.is_empty() {
                     finalize_blockquote(
-                        &mut items,
-                        &mut in_blockquote,
-                        &mut blockquote_start_line,
-                        &mut blockquote_start_offset,
+                        &mut self.items,
+                        &mut self.in_blockquote,
+                        &mut self.blockquote_start_line,
+                        &mut self.blockquote_start_offset,
                     );
                 }
-                // End active table if we're not in one
-                if in_table {
+                if self.in_table {
                     finalize_table(
-                        &mut items,
-                        &mut in_table,
-                        &mut table_start_line,
-                        &mut table_start_offset,
+                        &mut self.items,
+                        &mut self.in_table,
+                        &mut self.table_start_line,
+                        &mut self.table_start_offset,
                     );
                 }
             }
         }
-
-        // Note: char_offset is now looked up from line_offsets map at loop start,
-        // so no manual tracking needed here.
     }
 
-    // Finalize any remaining content blocks at end of document
-    finalize_blockquote(
-        &mut items,
-        &mut in_blockquote,
-        &mut blockquote_start_line,
-        &mut blockquote_start_offset,
-    );
-    finalize_table(
-        &mut items,
-        &mut in_table,
-        &mut table_start_line,
-        &mut table_start_offset,
-    );
+    fn finish(mut self, word_count: usize) -> DocumentOutline {
+        finalize_blockquote(
+            &mut self.items,
+            &mut self.in_blockquote,
+            &mut self.blockquote_start_line,
+            &mut self.blockquote_start_offset,
+        );
+        finalize_table(
+            &mut self.items,
+            &mut self.in_table,
+            &mut self.table_start_line,
+            &mut self.table_start_offset,
+        );
 
-    // Count only headings for heading_count
-    let heading_count = items.iter().filter(|i| i.is_heading()).count();
+        let heading_count = self.items.iter().filter(|i| i.is_heading()).count();
+        let estimated_read_time = ((word_count as f32 / 200.0).ceil() as u32).max(1);
 
-    // Calculate estimated reading time (average 200 words per minute)
-    let word_count = text.split_whitespace().count();
-    let estimated_read_time = ((word_count as f32 / 200.0).ceil() as u32).max(1);
-
-    DocumentOutline {
-        heading_count,
-        items,
-        estimated_read_time,
-        outline_type: OutlineType::Markdown,
+        DocumentOutline {
+            heading_count,
+            items: self.items,
+            estimated_read_time,
+            outline_type: OutlineType::Markdown,
+        }
     }
+}
+
+/// Extract headings and content blocks from raw markdown text.
+///
+/// Small files keep this `&str` path, including the `\n`-based character
+/// offsets. Large files use [`extract_outline_from_buffer`].
+pub fn extract_outline(text: &str) -> DocumentOutline {
+    let line_offsets: Vec<usize> = {
+        let mut offsets = vec![0];
+        for (i, ch) in text.chars().enumerate() {
+            if ch == '\n' {
+                offsets.push(i + 1);
+            }
+        }
+        offsets
+    };
+
+    let mut scan = OutlineScan::default();
+    for (line_idx, line) in text.lines().enumerate() {
+        let char_offset = line_offsets.get(line_idx).copied().unwrap_or(0);
+        scan.push_line(line_idx + 1, line, char_offset);
+    }
+    scan.finish(text.split_whitespace().count())
+}
+
+/// Outline scan over rope lines. Does not build a document `String`.
+pub fn extract_outline_from_buffer(buffer: &super::ferrite::TextBuffer) -> DocumentOutline {
+    let mut scan = OutlineScan::default();
+    let mut words = 0usize;
+    let count = buffer.logical_line_count();
+    for index in 0..count {
+        let char_offset = buffer.line_to_char(index);
+        buffer.with_logical_line(index, |line| {
+            words += line.split_whitespace().count();
+            scan.push_line(index + 1, line, char_offset);
+        });
+    }
+    scan.finish(words)
 }
 
 /// Helper to finalize a blockquote and add it to items
@@ -669,6 +666,47 @@ pub fn extract_outline_for_file(text: &str, file_path: Option<&Path>) -> Documen
 
     // Default to markdown outline
     extract_outline(text)
+}
+
+/// Outline and stats for one tab.
+///
+/// `update_outline_if_needed` calls this. Files at or above the large-file
+/// threshold never materialize a document `String`. CSV, TSV, image, PDF,
+/// JSON, YAML, and TOML get an empty outline. Markdown walks rope lines.
+/// Smaller files keep [`extract_outline_for_file`].
+pub fn outline_for_tab(
+    document: &super::ferrite::TextBuffer,
+    file_type: crate::state::FileType,
+    path: Option<&Path>,
+    memory_large: bool,
+) -> (DocumentOutline, Option<super::stats::DocumentStats>) {
+    use crate::state::FileType;
+
+    if memory_large {
+        return match file_type {
+            FileType::Csv
+            | FileType::Tsv
+            | FileType::Image
+            | FileType::Pdf
+            | FileType::Json
+            | FileType::Yaml
+            | FileType::Toml => (DocumentOutline::new(), None),
+            FileType::Markdown => (
+                extract_outline_from_buffer(document),
+                Some(super::stats::DocumentStats::from_buffer(document)),
+            ),
+            FileType::Unknown => (extract_outline_from_buffer(document), None),
+        };
+    }
+
+    let text = document.materialize_full_string();
+    let outline = extract_outline_for_file(&text, path);
+    let stats = if matches!(outline.outline_type, OutlineType::Markdown) {
+        Some(super::stats::DocumentStats::from_text(&text))
+    } else {
+        None
+    };
+    (outline, stats)
 }
 
 /// Extract outline from structured files (JSON, YAML, TOML).
@@ -1657,5 +1695,23 @@ The end."#;
         // Not an image
         assert_eq!(parse_image("regular text"), None);
         assert_eq!(parse_image("[link](url)"), None); // Link, not image
+    }
+
+    #[test]
+    fn buffer_outline_matches_string_outline() {
+        let text = "# Heading\n\n```mermaid\ngraph TD\n  A-->B\n```\n\n![alt](pic.png)\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n> quote\n> more\n";
+        let from_str = extract_outline(text);
+        let buffer = crate::editor::TextBuffer::from_string(text);
+        let from_buf = extract_outline_from_buffer(&buffer);
+        assert_eq!(from_str.heading_count, from_buf.heading_count);
+        assert_eq!(from_str.estimated_read_time, from_buf.estimated_read_time);
+        assert_eq!(from_str.items.len(), from_buf.items.len());
+        for (a, b) in from_str.items.iter().zip(&from_buf.items) {
+            assert_eq!(a.level, b.level);
+            assert_eq!(a.title, b.title);
+            assert_eq!(a.line, b.line);
+            assert_eq!(a.char_offset, b.char_offset);
+            assert_eq!(a.content_type, b.content_type);
+        }
     }
 }

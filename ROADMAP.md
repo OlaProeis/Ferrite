@@ -16,7 +16,7 @@ Forward-looking plan for Ferrite — what we're building next. **Shipped release
 |------|-------------|
 | **Mermaid** | Git graph rewrite, mmdr evaluation (partial-adopt), `@pos` manual layout, FC-83b / `linkStyle interpolate`; **diagram popup viewer** (zoom/pan, Select/Hand modes); subgraph title width stabilized ([#159](https://github.com/OlaProeis/Ferrite/pull/159)); **fidelity wave ([#165](https://github.com/OlaProeis/Ferrite/issues/165))**: inline fit-to-pane + Fit/Native toggle, `sequenceDiagram autonumber`, multi-word/CJK subgraph titles, dense-layout spacing improvements |
 | **Embeds** | YouTube wry WebView (custom-protocol relay page + iframe; Error 153 fixed on Windows) + thumbnail fallback ([#119](https://github.com/OlaProeis/Ferrite/issues/119)); modal/overlay z-order occlusion; navigation allowlist + popup→browser hardening; primary-window-only playback (thumbnail fallback in secondary windows). **Linux/WebKitGTK Error 153 (QA ISS-69) is deferred to v0.3.2** |
-| **Multi-window** | New Window, per-window tabs, session v2, focused-window routing ([#125](https://github.com/OlaProeis/Ferrite/issues/125)) |
+| **Multi-window** | New Window, per-window tabs, session v2, focused-window routing ([#125](https://github.com/OlaProeis/Ferrite/issues/125)). **Panic `working window must exist` ([#214](https://github.com/OlaProeis/Ferrite/issues/214)) is tracked for v0.3.2** |
 | **Tables & CSV** | GFM column alignment ([#140](https://github.com/OlaProeis/Ferrite/issues/140)); CSV rendered cell editing MVP **with Tab / Shift+Tab + arrow cell navigation** (arrows stay inside the grid); raw-mode column guides; full-content table-cache hash so a mid-file Raw edit survives the next cell commit ([#196](https://github.com/OlaProeis/Ferrite/issues/196)) |
 | **GitHub HTML** | Phases 1–2 (`<div align>`, `<details>`, `<kbd>`, `<sup>`/`<sub>`, sized images); post-ship parser/render fixes (inline coalesce panic, single-line divs, center alignment, AST inline display). Fixture: [`test_md/test_github_html.md`](test_md/test_github_html.md) |
 | **Settings** | **Search-first Settings redesign** — instant search across all settings incl. keyboard shortcut names (Ctrl+F / Esc), category filter chips with live match counts, Recently Changed + Essentials default view, About moved to a corner-button popup; monolithic `settings.rs` split into a declarative registry + per-section modules (`src/ui/settings/`) |
@@ -137,9 +137,13 @@ v0.3.1 shipped on November 11, 2026 — see [Recently Completed — v0.3.1](#rec
 
 ### v0.3.2 - LSP, Large-file Memory, FerriteEditor Crate, Mermaid Crate, GitHub HTML Phase 3 & Format Coverage
 
-**Theme:** Ship LSP for real (deferred from v0.3.1), cut large-file RAM to one rope, extract the text editor and Mermaid renderer as reusable crates, fill in the GitHub HTML rendering tail, and broaden the file-type viewer set.
+**Theme:** Ship LSP for real (deferred from v0.3.1), keep large-file RAM at one rope (landed), extract the text editor and Mermaid renderer as reusable crates, fill in the GitHub HTML rendering tail, and broaden the file-type viewer set.
 
-**Implementation plan:** [`docs/v0.3.2-plan.md`](docs/v0.3.2-plan.md). Math preview and the `serde_norway` swap landed 2026-11-18. `notify` 8.2.2 is on branch `notify-8` and is not in this tree yet. Wave 1 left is large-file memory and the leftover 0.3.1 cosmetic bundle. Later waves stay sequenced there so the editor crate, Mermaid extraction, LSP, and HTML phase 3 do not start early.
+**Implementation plan:** [`docs/v0.3.2-plan.md`](docs/v0.3.2-plan.md). Math preview and the `serde_norway` swap landed 2026-11-18. Large-file memory steps 1–3 landed 2026-11-19. `notify` 8.2.2 is on branch `notify-8` and is not in this tree yet. Wave 1 left is the [#214](https://github.com/OlaProeis/Ferrite/issues/214) multi-window panic, then the leftover 0.3.1 cosmetic bundle. Later waves stay sequenced there so the editor crate, Mermaid extraction, LSP, and HTML phase 3 do not start early.
+
+#### Bug fixes
+
+- [ ] **Panic: `working window must exist`** ([#214](https://github.com/OlaProeis/Ferrite/issues/214)) — The root frame records tab activation before `working_window_id` is pinned to a window that is still in the list. After New Window, a focus change, or a closed secondary window, that id can point at a window already removed, and `context_window()` aborts the process (`track_tab_activation` → `active_tab()`). Reported on Xubuntu with v0.3.1 by [@animaone](https://github.com/animaone). v0.3.2 retargets a missing working window (focused window, otherwise the primary) and samples tab activation after that.
 
 #### Landed on `0.3.2-experimental`
 
@@ -149,6 +153,7 @@ v0.3.1 shipped on November 11, 2026 — see [Recently Completed — v0.3.1](#rec
 - [x] **Math preview** ([#191](https://github.com/OlaProeis/Ferrite/issues/191)) — `$...$` and `$$...$$` rasterize in Rendered and Split. The source stays LaTeX. Export does not typeset math. Palette, formula editing, and export typesetting stay on the v0.4.0 list.
 - [ ] **`notify` 6.1.1 → 8.2.2** — Done on branch `notify-8`, not merged here. `RecommendedWatcher` with default features; poll interval only for the poll backend. Notify 9 is not included. See [`file-watcher-own-save.md`](docs/technical/files/file-watcher-own-save.md).
 - [x] **YAML parser (`serde_norway` 0.9.42)** — Replaced abandoned `serde_yaml` 0.9 on branch `serde-norway`. Frontmatter properties keep file key order. Mermaid `title:` frontmatter and the YAML tree viewer use the same crate.
+- [x] **Large-file memory (steps 1–3)** — One resident rope, no per-frame full-file copy, one allocator purge on open. Measured 2026-11-19: the 86 MB CSV sits at about 184 MB working set / 211 MB private about 10 seconds after launch (about 90 MB above an empty window). Not 1× the file. Detail under [Large-file memory](#large-file-memory).
 
 #### Dependency maintenance
 
@@ -158,11 +163,26 @@ One crate per branch, before the v0.3.2 tag. `serde_yaml` → `serde_norway` 0.9
 - [x] **`serde_yaml` 0.9 → `serde_norway` 0.9** — Done on branch `serde-norway`. Spec: [`serde-yaml-replacement.md`](docs/ai-workflow/prompts/serde-yaml-replacement.md).
 - [ ] **comrak 0.22.0 → 1.0** — Markdown parser. `1.0.0` was published 2026-11-17; let that release settle, then read the 1.0 changelog and bump it on its own branch. Cover preview, GFM tables, task lists, and the GitHub HTML subset. Do not combine it with the egui bump.
 
-#### Large-file memory
-*Measured 2026-11-12: Raw view of `test_md/very_large_test_data.csv` (82 MB) went from ~50 MB to ~370 MB working set. The file is stored as `Tab.content`, a full undo snapshot, and a rope. Rendered view does not free those copies. The old "80 MB file uses ~80 MB" claim is withdrawn. Step 2's bar is about +100–130 MB of rope, not 1× the file.*
+#### Fewer third-party crates
 
-- [ ] **Step 1 — drop the extra raw copies** — No full-buffer undo snapshot and no per-frame hash on large raw files; record `EditOperation`s from the rope edit; do not `to_string()` the rope on the frame that just built it. Leaves the string and the rope. **PRD:** [`prd-v0.3.2-large-file-memory-step1.md`](docs/ai-workflow/prds/prd-v0.3.2-large-file-memory-step1.md).
-- [ ] **Step 2 — one resident rope** — `TextBuffer` is the document. A full `String` exists only for save, export, or an explicit copy, then it is dropped. Do this before FerriteEditor crate extraction publishes the API. **PRD:** [`prd-v0.3.2-large-file-memory-step2.md`](docs/ai-workflow/prds/prd-v0.3.2-large-file-memory-step2.md).
+Not part of the current 0.3.2 wave. A Windows build compiles about 541 crates. This list is the order from the 2026-11-28 audit, so the cheap cuts happen before anyone rewrites a stack. One change per branch, same rule as the bumps above. Assessment: [`dependency-replacement-assessment.md`](docs/technical/planning/dependency-replacement-assessment.md). The shared crate repo is [`ferro-packs.md`](../FrameWork/docs/ferro-packs.md): `ferrowinbase` / `ferrowinui` stay Windows tray kits, and Ferrite does not move off egui until that UI has stopped moving.
+
+- [ ] **`krilla-svg` off the default build** — Nothing in `src/` calls it, and it still compiles `resvg` and `usvg`. PDF Phase 4 puts it back for vector Mermaid. See [`pdf-export.md`](docs/technical/viewers/pdf-export.md) and [`pdf-export-pipeline.md`](docs/technical/planning/pdf-export-pipeline.md).
+- [ ] **Delete `poll-promise`** — Optional, unused. `tokio` stays behind `async-workers`, which is off.
+- [ ] **`comrak` `default-features = false`** — Drops the CLI and comrak's private syntect edge. The parser and `SyntaxHighlighterAdapter` stay. Do this on its own branch, separate from the 1.0 bump.
+- [ ] **syntect and two-face on fancy-regex** — After comrak stops forcing `regex-onig`, drop Oniguruma. Compare PowerShell and TypeScript highlighting before calling it done.
+- [ ] **Small owned helpers** — `palette` (CSV rainbow), `open`, `sys-locale`, `env_logger`, then `clap` once comrak no longer pulls it. `log` stays.
+- [ ] **Replace `font-kit`** — Family list plus family name → font bytes, Windows first, using the `windows` crate already in the tree.
+- [ ] **`git2` → `git` porcelain** — Only if removing `libgit2-sys` is worth the status edge cases. `src/vcs/git.rs` is the whole slice.
+
+Extracting the editor and Mermaid crates does not shrink this tree. Those crates still sit on egui, and the editor still sits on ropey and harfrust. See the sections below.
+
+#### Large-file memory
+*Before this work (2026-11-12): Raw view of `test_md/very_large_test_data.csv` (82 MB) went from ~50 MB to ~370 MB working set. The file was stored as `Tab.content`, a full undo snapshot, and a rope. The old "80 MB file uses ~80 MB" claim stays withdrawn. The bar is about one rope (roughly +90–130 MB for that CSV), not 1× the file.*
+
+- [x] **Step 1 — drop the extra raw copies** — Done. No full-buffer undo snapshot and no per-frame hash on large raw files. Undo records `EditOperation`s from the rope edit. The open frame does not `to_string()` the rope it just built. **PRD:** [`prd-v0.3.2-large-file-memory-step1.md`](docs/ai-workflow/prds/prd-v0.3.2-large-file-memory-step1.md).
+- [x] **Step 2 — one resident rope** — Done 2026-11-19. `TextBuffer` is the document. A full `String` exists only for save, export, or an explicit copy, then it is dropped. **PRD:** [`prd-v0.3.2-large-file-memory-step2.md`](docs/ai-workflow/prds/prd-v0.3.2-large-file-memory-step2.md).
+- [x] **Step 3 — keep the purge** — Done 2026-11-19. Large CSV, TSV, image, and PDF files skip the full-string fold and outline scans. The open path calls `purge_allocator_caches()` once after the first frame. Snippet checks read the caret line, so the next frames do not allocate the file again. Release, Windows, about 10 seconds after launch: **184 MB working set, 211 MB private** (outline panel on: **185 / 209**). Empty window about 97 / 121. About 90 MB of commit for the rope. Not 1× the file. **PRD:** [`prd-v0.3.2-large-file-memory-step3.md`](docs/ai-workflow/prds/prd-v0.3.2-large-file-memory-step3.md).
 
 #### LSP Integration (All 4 Phases) — Drop the feature flag
 *Deferred from v0.3.1: capacity reserved for Mermaid wave 2 and multi-window. Code remains in-tree behind the `lsp` feature flag. Target: **v0.3.2+**.*
@@ -185,9 +205,11 @@ One crate per branch, before the v0.3.2 tag. `serde_yaml` → `serde_norway` 0.9
 - [ ] **Examples & docs** — `examples/minimal.rs` (basic egui app); crate README + link from [`docs/technical/editor/architecture.md`](docs/technical/editor/architecture.md).
 - [ ] **Regression pass** — Large files, word wrap, multi-cursor, IME/CJK/complex script, find/replace, code folding, bracket matching.
 
-*Out of scope:* rendered WYSIWYG crate, headless/non-egui backends (see v0.4.0 long-term).
+*Out of scope:* rendered WYSIWYG crate, headless/non-egui backends (see v0.4.0 long-term). Replacing ropey, egui, or harfrust is also out of scope: the extracted crate depends on them. See [`dependency-replacement-assessment.md`](docs/technical/planning/dependency-replacement-assessment.md) and [`ferro-packs.md`](../FrameWork/docs/ferro-packs.md).
 
 #### Mermaid Crate Extraction
+*Moving `src/markdown/mermaid/` into FrameWork does not drop egui or `blake3`. The dependency audit is [`dependency-replacement-assessment.md`](docs/technical/planning/dependency-replacement-assessment.md).*
+
 - [ ] **Standalone crate** - Backend-agnostic architecture with SVG, PNG, and egui outputs.
 - [ ] **Public API** - `parse()`, `layout()`, `render()` pipeline.
 - [ ] **SVG export** - Generate valid SVG files from diagrams.

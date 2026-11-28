@@ -46,7 +46,20 @@ impl TextStats {
     /// This is an efficient single-pass algorithm that calculates all
     /// statistics simultaneously.
     pub fn from_text(text: &str) -> Self {
-        if text.is_empty() {
+        Self::from_char_iter(text.chars(), count_lines(text), text.is_empty())
+    }
+
+    /// Statistics from a rope. Walks chunks and does not build a document `String`.
+    pub fn from_buffer(buffer: &super::ferrite::TextBuffer) -> Self {
+        Self::from_char_iter(
+            buffer.chunks().flat_map(|chunk| chunk.chars()),
+            buffer.line_count(),
+            buffer.len_bytes() == 0,
+        )
+    }
+
+    fn from_char_iter(chars: impl Iterator<Item = char>, lines: usize, empty: bool) -> Self {
+        if empty {
             return Self {
                 words: 0,
                 characters: 0,
@@ -57,9 +70,7 @@ impl TextStats {
         }
 
         let mut stats = Self::new();
-
-        // Count lines using the existing function
-        stats.lines = count_lines(text);
+        stats.lines = lines;
 
         // Single pass for words, characters, and paragraphs
         let mut in_word = false;
@@ -67,7 +78,7 @@ impl TextStats {
         let mut consecutive_newlines = 0;
         let mut line_has_content = false;
 
-        for ch in text.chars() {
+        for ch in chars {
             // Count all characters
             stats.characters += 1;
 
@@ -173,6 +184,12 @@ pub struct DocumentStats {
     pub horizontal_rule_count: usize,
 }
 
+#[derive(Default)]
+struct MarkdownScan {
+    in_code_block: bool,
+    code_block_is_mermaid: bool,
+}
+
 impl DocumentStats {
     /// Create empty document statistics.
     #[allow(dead_code)] // Public API for stats initialization
@@ -200,69 +217,88 @@ impl DocumentStats {
         stats
     }
 
+    /// Same element counts as [`Self::from_text`], walking rope lines.
+    ///
+    /// Does not build a document `String`.
+    pub fn from_buffer(buffer: &super::ferrite::TextBuffer) -> Self {
+        let text_stats = TextStats::from_buffer(buffer);
+        let mut stats = Self {
+            text: text_stats,
+            ..Default::default()
+        };
+        stats.reading_time_minutes = ((stats.text.words as f32 / 250.0).ceil() as u32).max(1);
+
+        let mut scan = MarkdownScan::default();
+        let count = buffer.logical_line_count();
+        for index in 0..count {
+            buffer.with_logical_line(index, |line| {
+                stats.observe_markdown_line(line, &mut scan);
+            });
+        }
+        stats
+    }
+
     /// Parse markdown elements from text.
     fn parse_markdown_elements(&mut self, text: &str) {
-        let mut in_code_block = false;
-        let mut code_block_is_mermaid = false;
-
+        let mut scan = MarkdownScan::default();
         for line in text.lines() {
-            let trimmed = line.trim();
-
-            // Handle code block boundaries
-            if trimmed.starts_with("```") {
-                if !in_code_block {
-                    // Starting a code block
-                    in_code_block = true;
-                    let lang = trimmed.trim_start_matches('`').trim();
-                    code_block_is_mermaid = lang.eq_ignore_ascii_case("mermaid");
-                } else {
-                    // Ending a code block - count it
-                    if code_block_is_mermaid {
-                        self.mermaid_count += 1;
-                    } else {
-                        self.code_block_count += 1;
-                    }
-                    in_code_block = false;
-                    code_block_is_mermaid = false;
-                }
-                continue;
-            }
-
-            // Skip content inside code blocks
-            if in_code_block {
-                continue;
-            }
-
-            // Check for headings
-            if let Some(level) = Self::parse_heading_level(trimmed) {
-                if level >= 1 && level <= 6 {
-                    self.headings_by_level[(level - 1) as usize] += 1;
-                    self.heading_count += 1;
-                }
-            }
-            // Check for horizontal rules
-            else if Self::is_horizontal_rule(trimmed) {
-                self.horizontal_rule_count += 1;
-            }
-            // Check for list items
-            else if Self::is_list_item(trimmed) {
-                self.list_item_count += 1;
-            }
-            // Check for blockquotes (only first line of multi-line quote)
-            else if trimmed.starts_with('>') {
-                // Count blockquote starts (simplified - counts each > line)
-                // A more accurate count would track contiguous blockquote sections
-            }
-
-            // Check for tables (simplified - count lines with | that aren't in code)
-            if Self::is_table_line(trimmed) && !trimmed.starts_with('>') {
-                // Tables are counted by the outline extractor, we'll sync with that
-            }
-
-            // Count links and images (can appear anywhere in a line)
-            self.link_count += Self::count_links(line);
-            self.image_count += Self::count_images(line);
+            self.observe_markdown_line(line, &mut scan);
         }
+    }
+
+    fn observe_markdown_line(&mut self, line: &str, scan: &mut MarkdownScan) {
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("```") {
+            if !scan.in_code_block {
+                scan.in_code_block = true;
+                let lang = trimmed.trim_start_matches('`').trim();
+                scan.code_block_is_mermaid = lang.eq_ignore_ascii_case("mermaid");
+            } else {
+                if scan.code_block_is_mermaid {
+                    self.mermaid_count += 1;
+                } else {
+                    self.code_block_count += 1;
+                }
+                scan.in_code_block = false;
+                scan.code_block_is_mermaid = false;
+            }
+            return;
+        }
+
+        if scan.in_code_block {
+            return;
+        }
+
+        // Check for headings
+        if let Some(level) = Self::parse_heading_level(trimmed) {
+            if level >= 1 && level <= 6 {
+                self.headings_by_level[(level - 1) as usize] += 1;
+                self.heading_count += 1;
+            }
+        }
+        // Check for horizontal rules
+        else if Self::is_horizontal_rule(trimmed) {
+            self.horizontal_rule_count += 1;
+        }
+        // Check for list items
+        else if Self::is_list_item(trimmed) {
+            self.list_item_count += 1;
+        }
+        // Check for blockquotes (only first line of multi-line quote)
+        else if trimmed.starts_with('>') {
+            // Count blockquote starts (simplified - counts each > line)
+            // A more accurate count would track contiguous blockquote sections
+        }
+
+        // Check for tables (simplified - count lines with | that aren't in code)
+        if Self::is_table_line(trimmed) && !trimmed.starts_with('>') {
+            // Tables are counted by the outline extractor, we'll sync with that
+        }
+
+        // Count links and images (can appear anywhere in a line)
+        self.link_count += Self::count_links(line);
+        self.image_count += Self::count_images(line);
     }
 
     /// Parse heading level from a line (1-6 for H1-H6, None if not a heading).

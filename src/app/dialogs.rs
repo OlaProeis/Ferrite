@@ -467,7 +467,7 @@ impl FerriteApp {
 
                     // Clone content to avoid borrow conflict with find_state
                     // This only happens after debounce delay, not on every keystroke
-                    let content = self.state.active_tab().map(|t| t.content.clone());
+                    let content = self.state.active_tab().map(|t| t.materialize_text());
                     if let Some(content) = content {
                         let match_count = self.state.ui.find_state.find_matches(&content);
                         if match_count > 0 {

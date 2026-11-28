@@ -27,6 +27,7 @@ mod view;
 pub mod vim;
 
 // Re-export the main types for external use
+pub use buffer::{full_string_materializations, JournaledEdit, TextBuffer};
 pub use cursor::Cursor;
 pub use editor::FerriteEditor;
 pub use history::{

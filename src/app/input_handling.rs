@@ -481,7 +481,7 @@ impl FerriteApp {
 
             // Get mutable access to tab
             let tab = self.state.active_tab_mut().unwrap();
-            let old_content = tab.content.clone();
+            let old_content = tab.materialize_text();
             let old_cursor = tab.cursors.primary().head;
 
             match action {
@@ -494,18 +494,23 @@ impl FerriteApp {
                         return true;
                     };
 
-                    let start_byte = char_index_to_byte_index(&tab.content, start_char);
-                    let end_byte = char_index_to_byte_index(&tab.content, end_char);
-                    if tab.content.get(start_byte..end_byte) != Some(selected_text.as_str()) {
+                    let mut mismatch = false;
+                    let new_cursor_pos = tab.edit_text(|text| {
+                        let start_byte = char_index_to_byte_index(text, start_char);
+                        let end_byte = char_index_to_byte_index(text, end_char);
+                        if text.get(start_byte..end_byte) != Some(selected_text.as_str()) {
+                            mismatch = true;
+                            return 0;
+                        }
+                        replace_selection_with_link(text, start_char, end_char, &url)
+                    });
+                    if mismatch {
                         warn!(
-                            "Smart paste: Selection text mismatch at bytes {}..{}",
-                            start_byte, end_byte
+                            "Smart paste: Selection text mismatch for '{}'",
+                            selected_text
                         );
                         return true;
                     }
-
-                    let new_cursor_pos =
-                        replace_selection_with_link(&mut tab.content, start_char, end_char, &url);
 
                     tab.pending_cursor_restore = Some(new_cursor_pos);
                     tab.cursors
@@ -524,14 +529,12 @@ impl FerriteApp {
                     let image = format!("![]({})", url);
                     let image_len = image.chars().count();
 
-                    let cursor_byte_pos =
-                        cursor_byte_from_line_col(&tab.content, cursor_line, cursor_col);
-
-                    // Insert at cursor byte position
-                    tab.content.insert_str(cursor_byte_pos, &image);
-
-                    // Position cursor after the image
-                    let cursor_char_pos = tab.content[..cursor_byte_pos].chars().count();
+                    let cursor_char_pos = tab.edit_text(|text| {
+                        let cursor_byte_pos =
+                            cursor_byte_from_line_col(text, cursor_line, cursor_col);
+                        text.insert_str(cursor_byte_pos, &image);
+                        text[..cursor_byte_pos].chars().count()
+                    });
                     let new_cursor_pos = cursor_char_pos + image_len;
                     tab.pending_cursor_restore = Some(new_cursor_pos);
                     tab.cursors
@@ -844,7 +847,7 @@ impl FerriteApp {
         }
 
         // Get content for skip-over peek (only when a bracket key is present this frame)
-        let content = tab.content.clone();
+        let content = tab.materialize_text();
 
         // Helper to convert char position to byte position
         let char_to_byte = |text: &str, char_idx: usize| -> usize {
@@ -922,22 +925,17 @@ impl FerriteApp {
             match action {
                 AutoCloseAction::WrapSelection { opener, closer } => {
                     let (start_char, end_char) = selection_range.unwrap();
-                    let start_byte = char_to_byte(&tab.content, start_char);
-                    let end_byte = char_to_byte(&tab.content, end_char);
-
-                    // Get selected text
-                    let selected_text = tab.content[start_byte..end_byte].to_string();
-                    let selected_len = selected_text.chars().count();
-
-                    // Save for undo
-                    let old_content = tab.content.clone();
+                    let old_content = tab.materialize_text();
                     let old_cursor = cursor_char_pos;
-
-                    // Build wrapped text: opener + selected + closer
-                    let wrapped = format!("{}{}{}", opener, selected_text, closer);
-
-                    // Replace selection with wrapped text
-                    tab.content.replace_range(start_byte..end_byte, &wrapped);
+                    let (selected_text, selected_len) = tab.edit_text(|text| {
+                        let start_byte = char_to_byte(text, start_char);
+                        let end_byte = char_to_byte(text, end_char);
+                        let selected_text = text[start_byte..end_byte].to_string();
+                        let selected_len = selected_text.chars().count();
+                        let wrapped = format!("{opener}{selected_text}{closer}");
+                        text.replace_range(start_byte..end_byte, &wrapped);
+                        (selected_text, selected_len)
+                    });
 
                     // Position cursor after the closing bracket
                     let new_cursor_pos = start_char + 1 + selected_len + 1;
@@ -992,7 +990,7 @@ impl FerriteApp {
 
         // Check if exactly one character was inserted at the cursor position
         let content_len_diff =
-            tab.content.chars().count() as isize - pre_render_content.chars().count() as isize;
+            tab.document().len() as isize - pre_render_content.chars().count() as isize;
 
         if content_len_diff != 1 {
             return; // Not a single character insertion
@@ -1014,18 +1012,23 @@ impl FerriteApp {
                 .unwrap_or(text.len())
         };
 
-        let prev_char_byte = char_to_byte(&tab.content, cursor_char_pos - 1);
-        let cursor_byte = char_to_byte(&tab.content, cursor_char_pos);
-
-        let just_typed = tab.content[prev_char_byte..cursor_byte].chars().next();
+        let just_typed = tab.with_text(|text| {
+            let prev_char_byte = char_to_byte(text, cursor_char_pos - 1);
+            let cursor_byte = char_to_byte(text, cursor_char_pos);
+            text[prev_char_byte..cursor_byte].chars().next()
+        });
 
         if let Some(opener) = just_typed {
             if let Some(closer) = Self::get_closing_bracket(opener) {
-                if !Self::should_insert_auto_closer(&tab.content, cursor_char_pos, opener) {
+                if !tab.with_text(|text| {
+                    Self::should_insert_auto_closer(text, cursor_char_pos, opener)
+                }) {
                     return;
                 }
-                // Insert the closing bracket at cursor position
-                tab.content.insert(cursor_byte, closer);
+                let cursor_byte = tab.with_text(|text| char_to_byte(text, cursor_char_pos));
+                tab.edit_text(|text| {
+                    text.insert(cursor_byte, closer);
+                });
 
                 // Keep cursor between the brackets (position hasn't changed)
                 // TextEdit will update, but we want cursor to stay where it is

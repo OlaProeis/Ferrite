@@ -14,6 +14,7 @@ use rust_i18n::t;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(test)]
 use super::ferrite::Cursor;
@@ -246,8 +247,14 @@ pub fn cleanup_ferrite_editor(ctx: &egui::Context, tab_id: usize) {
     });
 }
 
-/// File size threshold above which some features are disabled (5MB)
-const LARGE_FILE_THRESHOLD: usize = 5 * 1024 * 1024;
+/// File size above which some raw-editor features are disabled (5MB).
+///
+/// Distinct from [`crate::state::LARGE_FILE_THRESHOLD`] (1MB), which gates the
+/// large-file undo and sync path.
+const LARGE_FILE_FEATURE_THRESHOLD: usize = 5 * 1024 * 1024;
+
+/// One log for skipping the full-string anomalous-shrink compare on a large raw file.
+static LARGE_FILE_ANOMALOUS_COMPARE_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Compute a fast hash of a string for cache invalidation.
 fn compute_content_hash(s: &str) -> u64 {
@@ -256,7 +263,11 @@ fn compute_content_hash(s: &str) -> u64 {
     hasher.finish()
 }
 
-/// Decide whether Tab content must be pushed into the FerriteEditor rope.
+/// Decide whether the tab rope must be pushed into the FerriteEditor.
+///
+/// Version and length are enough. This does not hash or materialize the rope.
+/// `skip_full_hash` only selects the unchanged-frame reason string so large-file
+/// tests can tell a skipped hash from a small-file version match.
 fn editor_needs_content_sync(
     has_editor: bool,
     existing_len: Option<usize>,
@@ -264,35 +275,66 @@ fn editor_needs_content_sync(
     existing_hash: Option<u64>,
     existing_version: Option<u64>,
     tab_content_version: u64,
-    is_large_file: bool,
-    content: &str,
+    skip_full_hash: bool,
 ) -> (bool, u64, &'static str) {
     if !has_editor {
-        let hash = compute_content_hash(content);
-        return (true, hash, "no_editor");
+        return (true, 0, "no_editor");
     }
     if existing_version != Some(tab_content_version) {
-        let hash = compute_content_hash(content);
-        return (true, hash, "version_changed");
+        return (true, existing_hash.unwrap_or(0), "version_changed");
     }
     if existing_len != Some(content_len) {
-        let hash = compute_content_hash(content);
-        return (true, hash, "length_changed");
+        return (true, existing_hash.unwrap_or(0), "length_changed");
     }
-    if let Some(existing) = existing_hash {
-        if is_large_file {
-            (false, existing, "large_file_skip")
-        } else {
-            let hash = compute_content_hash(content);
-            if hash != existing {
-                (true, hash, "hash_mismatch")
-            } else {
-                (false, hash, "hash_match")
-            }
-        }
+    if existing_hash.is_none() {
+        return (true, 0, "no_hash");
+    }
+    if skip_full_hash {
+        (false, existing_hash.unwrap_or(0), "large_file_skip")
     } else {
-        let hash = compute_content_hash(content);
-        (true, hash, "no_hash")
+        (false, existing_hash.unwrap_or(0), "hash_match")
+    }
+}
+
+/// Replace the editor rope with a share of the tab rope and restore the caret.
+///
+/// [`TextBuffer::share`] does not allocate a `String`.
+fn apply_tab_content_to_editor(editor: &mut FerriteEditor, tab: &Tab) {
+    debug!(
+        "Syncing Tab content to FerriteEditor for tab {} (content_len={}, scroll_offset={:.1}, cursor=({},{}))",
+        tab.id,
+        tab.text_len(),
+        tab.scroll_offset,
+        tab.cursor_position.0,
+        tab.cursor_position.1
+    );
+    editor.set_buffer(tab.document().share());
+
+    let (cursor_line, cursor_col) = tab.cursor_position;
+    editor.set_cursor(super::ferrite::Cursor::new(cursor_line, cursor_col));
+
+    let line_height = editor.view().line_height();
+    if line_height > 0.0 && tab.scroll_offset > 0.0 {
+        let current_first_line = editor.view().first_visible_line();
+        let expected_first_line = (tab.scroll_offset / line_height) as usize;
+        if current_first_line.abs_diff(expected_first_line) > 5 {
+            let total_lines = editor.buffer().line_count();
+            editor
+                .view_mut()
+                .scroll_to_absolute(tab.scroll_offset, total_lines);
+            debug!(
+                "Restored viewport to absolute offset {:.1}px (line_height={:.1})",
+                tab.scroll_offset, line_height
+            );
+        }
+    }
+}
+
+fn log_skipped_large_file_anomalous_shrink(tab_id: usize) {
+    if !LARGE_FILE_ANOMALOUS_COMPARE_LOGGED.swap(true, Ordering::Relaxed) {
+        log::error!(
+            "EditorWidget: large tab {tab_id} shrank in one frame; skipped the full-buffer anomalous-shrink compare. Undo uses the recorded edit operations."
+        );
     }
 }
 
@@ -737,16 +779,21 @@ impl<'a> EditorWidget<'a> {
         let tab_id = self.tab.id;
         let _base_id = self.id.unwrap_or_else(|| ui.id().with("ferrite_editor"));
 
-        // Capture an undo snapshot of the pre-edit content so edits made
-        // through FerriteEditor are recorded in `tab.edit_history` (the stack
-        // that Ctrl+Z / Ctrl+Y consult via `handle_undo` / `handle_redo`).
-        // Without this the tab's edit history stays empty and users see
-        // "Nothing to undo" even after typing — a v0.2.8 regression.
-        self.tab.prepare_undo_snapshot_hashed();
+        // Raw edits are journaled on the editor rope for every file size.
+        // The tab rope is a share of that rope after the frame. No snapshot
+        // `String` is kept. A small-file anomalous shrink still materializes
+        // the pre-edit rope once, inside the shrink branch, then drops it.
+        let content_len = self.tab.text_len();
+        let memory_large = content_len >= crate::state::LARGE_FILE_THRESHOLD;
+        self.tab.drop_pending_undo_snapshot();
+        let mut pre_edit = if memory_large {
+            None
+        } else {
+            Some(self.tab.document().share())
+        };
 
         // Check if this is a large file (disable some features for performance)
-        let content_len = self.tab.content.len();
-        let is_large_file = content_len > LARGE_FILE_THRESHOLD;
+        let is_large_file = content_len > LARGE_FILE_FEATURE_THRESHOLD;
         if is_large_file {
             debug!(
                 "Large file detected ({}MB), some features may be disabled",
@@ -757,7 +804,7 @@ impl<'a> EditorWidget<'a> {
         // Get or create FerriteEditor from storage
         // PERFORMANCE: Avoid hashing large content every frame!
         // Use content length as a quick check, only hash if length matches
-        let (mut editor, needs_content_sync, content_hash, _sync_reason) =
+        let (mut editor, needs_content_sync, content_hash, sync_reason) =
             ui.ctx().data_mut(|data| {
                 let storage = data.get_temp_mut_or_default::<FerriteEditorStorage>(egui::Id::NULL);
 
@@ -775,8 +822,7 @@ impl<'a> EditorWidget<'a> {
                     existing_hash,
                     existing_version,
                     tab_content_version,
-                    is_large_file,
-                    &self.tab.content,
+                    memory_large,
                 );
                 if sync_reason == "length_changed" {
                     debug!(
@@ -799,76 +845,21 @@ impl<'a> EditorWidget<'a> {
                 }
 
                 let editor = take_ferrite_editor_from_storage(storage, tab_id, || {
-                    FerriteEditor::from_string(&self.tab.content)
+                    FerriteEditor::from_buffer(self.tab.document().share())
                 });
 
                 (editor, needs_sync, hash, sync_reason)
             });
 
-        // Sync content from Tab to FerriteEditor if external changes detected
-        if needs_content_sync {
-            // Hash can desync from the stored cache while the rope still matches `tab.content`
-            // (e.g. after session restore). Avoid `buffer().to_string()` on large files every frame.
-            let editor_hash = compute_content_hash(&editor.buffer().to_string());
-            let content_actually_differs = editor_hash != content_hash;
-
-            if !content_actually_differs {
-                crate::diag::event(
-                    "editor_spurious_sync",
-                    format!(
-                        "tab {} hash cache stale but buffer matches tab (len={})",
-                        tab_id,
-                        self.tab.content.len()
-                    ),
-                );
-            } else if editor.buffer().to_string() == self.tab.content {
-                // Hash collision (extremely rare) — strings match, skip sync.
-                crate::diag::event(
-                    "editor_hash_collision",
-                    format!(
-                        "tab {} DefaultHasher collision at len {}",
-                        tab_id,
-                        self.tab.content.len()
-                    ),
-                );
-            } else {
-                // Content actually differs - perform sync
-                // Use set_content() to update buffer in-place, preserving view state,
-                // syntax highlighting, and other editor configuration. This avoids
-                // visual glitching that occurs when fully recreating the editor.
-                debug!(
-                    "Syncing Tab content to FerriteEditor for tab {} (content_len={}, scroll_offset={:.1}, cursor=({},{}))",
-                    tab_id, self.tab.content.len(), self.tab.scroll_offset,
-                    self.tab.cursor_position.0, self.tab.cursor_position.1
-                );
-                editor.set_content(&self.tab.content);
-
-                // Restore cursor position from Tab
-                let cursor_line = self.tab.cursor_position.0;
-                let cursor_col = self.tab.cursor_position.1;
-                editor.set_cursor(super::ferrite::Cursor::new(cursor_line, cursor_col));
-
-                // Restore viewport/scroll position from Tab if the view was reset
-                // The set_content() method preserves ViewState, so only restore
-                // if the current viewport seems wrong (e.g., editor was just created)
-                let line_height = editor.view().line_height();
-                if line_height > 0.0 && self.tab.scroll_offset > 0.0 {
-                    let current_first_line = editor.view().first_visible_line();
-                    let expected_first_line = (self.tab.scroll_offset / line_height) as usize;
-                    // Only restore if significantly off (more than 5 lines)
-                    if current_first_line.abs_diff(expected_first_line) > 5 {
-                        let total_lines = editor.buffer().line_count();
-                        editor
-                            .view_mut()
-                            .scroll_to_absolute(self.tab.scroll_offset, total_lines);
-                        debug!(
-                            "Restored viewport to absolute offset {:.1}px (line_height={:.1})",
-                            self.tab.scroll_offset, line_height
-                        );
-                    }
-                }
-            }
+        // Sync the editor rope from the tab when the version or length changed.
+        // `set_buffer` shares nodes. It does not build a `String`.
+        if needs_content_sync && sync_reason != "no_editor" {
+            apply_tab_content_to_editor(&mut editor, self.tab);
         }
+
+        // Journal every raw edit, including small files, so undo does not diff
+        // two document strings.
+        editor.set_edit_journal_enabled(true);
 
         if self.tab.pending_restore_editor_reset {
             self.tab.pending_restore_editor_reset = false;
@@ -1063,9 +1054,9 @@ impl<'a> EditorWidget<'a> {
         // sits on that index — between an opener and its closer — instead of
         // remaining after the closer (QA ISS-7).
         if let Some(char_pos) = self.tab.pending_cursor_restore.take() {
-            let max_chars = self.tab.content.chars().count();
+            let max_chars = self.tab.document().len();
             let char_pos = char_pos.min(max_chars);
-            let (line, col) = char_index_to_line_col(&self.tab.content, char_pos);
+            let (line, col) = self.tab.document().char_to_line_col(char_pos);
             editor.set_cursor(super::ferrite::Cursor::new(line, col));
             self.tab.set_cursor(char_pos);
             debug!(
@@ -1204,33 +1195,45 @@ impl<'a> EditorWidget<'a> {
         // detect changes without any string operations.
         let changed = editor.is_content_dirty();
         if changed {
-            // Only allocate string when we know content changed
-            self.tab.content = editor.buffer().to_string();
-            // Diff against the pre-edit snapshot captured at the top of
-            // show(). This:
-            //   1. Pushes ops onto `tab.edit_history` so Ctrl+Z / Ctrl+Y
-            //      (which read this stack via handle_undo/handle_redo)
-            //      work for raw-mode edits.
-            //   2. Bumps `content_version`, invalidating the cached
-            //      `is_modified()` so the title bar dirty-mark, the
-            //      on-close save prompt and auto-save all notice the
-            //      edit.
-            // Hotfix for v0.2.8 undo-broken / data-loss regression.
-            if anomalous_buffer_shrink {
-                self.tab.record_anomalous_buffer_shrink_from_snapshot();
+            // The editor rope already contains the edit. Record the journal,
+            // then share that rope back onto the tab. Do not build a `String`.
+            if anomalous_buffer_shrink && memory_large {
+                log_skipped_large_file_anomalous_shrink(tab_id);
+            }
+            let journal = editor.take_edit_journal();
+            if anomalous_buffer_shrink && !memory_large {
+                if let Some(pre) = pre_edit.take() {
+                    self.tab.adopt_editor_buffer(editor.buffer());
+                    self.tab.set_undo_baseline(pre);
+                    self.tab.record_anomalous_buffer_shrink_from_snapshot();
+                    self.tab.mark_content_edited();
+                }
+            } else if journal.is_empty() {
+                if editor.buffer().len_bytes() != self.tab.text_len() {
+                    log::error!(
+                        "EditorWidget: tab {tab_id} is dirty with an empty edit journal (rope {} bytes, tab {} bytes)",
+                        editor.buffer().len_bytes(),
+                        self.tab.text_len()
+                    );
+                    self.tab.adopt_editor_buffer(editor.buffer());
+                    self.tab.notify_external_content_change();
+                    self.tab.mark_content_edited();
+                }
             } else {
                 let cursor = editor.cursor();
                 let (editor_kind, timestamp_ms, break_before) =
                     editor.take_external_undo_recording();
-                self.tab.record_external_edit_from_snapshot_coalesced(
+                self.tab.record_large_raw_edit(
+                    journal,
                     break_before,
                     cursor.line,
                     cursor.column,
                     timestamp_ms,
                     editor_kind,
                 );
+                self.tab.adopt_editor_buffer(editor.buffer());
+                self.tab.mark_content_edited();
             }
-            self.tab.mark_content_edited();
         } else if !self.tab.skip_cursor_sync {
             let cursor = editor.cursor();
             if (cursor.line, cursor.column)
@@ -1258,10 +1261,12 @@ impl<'a> EditorWidget<'a> {
             let old_pos = self.tab.cursor_position;
             if self.tab.cursors.is_single() {
                 let sel = editor.selection();
-                let head =
-                    line_col_to_char_index(&self.tab.content, sel.head.line, sel.head.column);
-                let anchor =
-                    line_col_to_char_index(&self.tab.content, sel.anchor.line, sel.anchor.column);
+                let head = editor
+                    .buffer()
+                    .line_col_to_char(sel.head.line, sel.head.column);
+                let anchor = editor
+                    .buffer()
+                    .line_col_to_char(sel.anchor.line, sel.anchor.column);
                 if head == anchor {
                     self.tab.set_cursor(head);
                 } else {
@@ -1291,14 +1296,10 @@ impl<'a> EditorWidget<'a> {
 
         // Update content hash to reflect the new content (always persist `content_hash`
         // after a mismatch check — fixes spurious per-frame re-sync).
-        let new_content_hash = if changed {
-            compute_content_hash(&self.tab.content)
-        } else if needs_content_sync {
-            content_hash
-        } else {
-            content_hash
-        };
-        let new_content_len = self.tab.content.len();
+        // Large files do not re-hash the whole string on a keystroke. The
+        // stored hash is unused once version and length are current.
+        let new_content_hash = content_hash;
+        let new_content_len = self.tab.text_len();
 
         // Use absolute scroll position for output (accounts for wrapped line heights)
         let scroll_total_offset = absolute_scroll_y;
@@ -1714,32 +1715,14 @@ mod tests {
     #[test]
     fn test_editor_needs_content_sync_large_file_version_bump() {
         let len = 6 * 1024 * 1024;
-        let content_a = "a".repeat(len);
-        let content_b = "b".repeat(len);
 
-        let (needs, _, reason) = editor_needs_content_sync(
-            true,
-            Some(len),
-            len,
-            Some(compute_content_hash(&content_a)),
-            Some(1),
-            1,
-            true,
-            &content_b,
-        );
+        let (needs, _, reason) =
+            editor_needs_content_sync(true, Some(len), len, Some(1), Some(1), 1, true);
         assert!(!needs, "same version must skip hash on large files");
         assert_eq!(reason, "large_file_skip");
 
-        let (needs, _, reason) = editor_needs_content_sync(
-            true,
-            Some(len),
-            len,
-            Some(compute_content_hash(&content_a)),
-            Some(1),
-            2,
-            true,
-            &content_b,
-        );
+        let (needs, _, reason) =
+            editor_needs_content_sync(true, Some(len), len, Some(1), Some(1), 2, true);
         assert!(needs, "bumped content_version must force large-file resync");
         assert_eq!(reason, "version_changed");
     }
@@ -1822,17 +1805,171 @@ mod tests {
     #[test]
     fn spell_replacement_is_one_undo_group() {
         let mut tab = crate::state::Tab::new(1);
-        tab.content = "helo world".into();
+        tab.stage_document_text("helo world");
         tab.prepare_undo_snapshot_hashed();
-        let mut editor = FerriteEditor::from_string(&tab.content);
+        let mut editor = FerriteEditor::from_buffer(tab.document().share());
         editor.replace_word_range(
             crate::editor::ferrite::Cursor::new(0, 0),
             crate::editor::ferrite::Cursor::new(0, 4),
             "hello",
         );
-        tab.content = editor.buffer().to_string();
+        tab.adopt_editor_buffer(editor.buffer());
         tab.record_external_edit_from_snapshot();
         assert_eq!(tab.undo_count(), 1, "replacement must be one undo step");
-        assert_eq!(tab.content, "hello world");
+        assert!(tab.document_equals("hello world"));
+    }
+
+    fn large_raw_fixture() -> String {
+        let mut line = "a".repeat(79);
+        line.push('\n');
+        let mut content = String::new();
+        while content.len() < crate::state::LARGE_FILE_THRESHOLD {
+            content.push_str(&line);
+        }
+        content
+    }
+
+    fn commit_large_raw(tab: &mut crate::state::Tab, editor: &mut FerriteEditor) {
+        let journal = editor.take_edit_journal();
+        let cursor = editor.cursor();
+        let (kind, timestamp_ms, break_before) = editor.take_external_undo_recording();
+        tab.record_large_raw_edit(
+            journal,
+            break_before,
+            cursor.line,
+            cursor.column,
+            timestamp_ms,
+            kind,
+        );
+        tab.adopt_editor_buffer(editor.buffer());
+    }
+
+    /// Share the tab rope into the editor. Does not build a `String`.
+    fn resync_large_rope(editor: &mut FerriteEditor, tab: &crate::state::Tab) {
+        editor.set_buffer(tab.document().share());
+        editor.set_edit_journal_enabled(true);
+    }
+
+    #[test]
+    fn large_raw_show_keeps_no_snapshot_and_does_not_materialize_rope() {
+        let ctx = egui::Context::default();
+        let mut tab = crate::state::Tab::new(91);
+        tab.prepare_undo_snapshot_hashed();
+        assert!(tab.pending_undo_snapshot_is_some());
+        tab.stage_document_text(large_raw_fixture());
+        tab.increment_content_version();
+
+        let before = crate::editor::full_string_materializations();
+        let show = |tab: &mut crate::state::Tab| {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show_inside(ctx, |ui| {
+                    EditorWidget::new(tab)
+                        .word_wrap(false)
+                        .show_line_numbers(false)
+                        .show(ui);
+                });
+            });
+        };
+        show(&mut tab);
+        assert!(
+            !tab.pending_undo_snapshot_is_some(),
+            "large raw frame must drop the undo baseline"
+        );
+        let matches = get_ferrite_editor_mut(&ctx, tab.id, |editor| {
+            editor.buffer().eq_text(tab.document())
+        });
+        assert_eq!(matches, Some(true));
+
+        let end = tab.document().len();
+        tab.document_mut().insert(end, "Z");
+        tab.increment_content_version();
+        show(&mut tab);
+        assert!(!tab.pending_undo_snapshot_is_some());
+        let matches = get_ferrite_editor_mut(&ctx, tab.id, |editor| {
+            editor.buffer().eq_text(tab.document())
+        });
+        assert_eq!(
+            matches,
+            Some(true),
+            "version change must set_content without rope to_string"
+        );
+        assert_eq!(
+            crate::editor::full_string_materializations(),
+            before,
+            "create and resync must not materialize the rope"
+        );
+    }
+
+    #[test]
+    fn large_raw_edit_journal_round_trips_undo_redo() {
+        let fixture = large_raw_fixture();
+        let mut tab = crate::state::Tab::new(92);
+        tab.stage_document_text(fixture);
+        let mut editor = FerriteEditor::from_buffer(tab.document().share());
+        editor.set_edit_journal_enabled(true);
+
+        editor.insert_text_at_all_cursors("Z");
+        commit_large_raw(&mut tab, &mut editor);
+        editor.insert_text_at_all_cursors("Y");
+        commit_large_raw(&mut tab, &mut editor);
+
+        assert_eq!(
+            tab.undo_count(),
+            1,
+            "two typed chars coalesce into one step"
+        );
+        assert_eq!(tab.last_undo_group_stored_bytes(), Some(2));
+        assert_eq!(tab.document().prefix_bytes(2), "ZY");
+        assert!(editor.buffer().eq_text(tab.document()));
+        assert!(!tab.pending_undo_snapshot_is_some());
+
+        assert!(tab.undo().is_some());
+        assert!(!tab.pending_undo_snapshot_is_some());
+        assert_ne!(tab.document().prefix_bytes(2), "ZY");
+        resync_large_rope(&mut editor, &tab);
+        assert!(editor.buffer().eq_text(tab.document()));
+
+        assert!(tab.redo().is_some());
+        assert!(!tab.pending_undo_snapshot_is_some());
+        resync_large_rope(&mut editor, &tab);
+        assert!(editor.buffer().eq_text(tab.document()));
+        assert_eq!(tab.document().prefix_bytes(2), "ZY");
+
+        let clip = "P".repeat(4096);
+        editor.insert_text_at_all_cursors(&clip);
+        commit_large_raw(&mut tab, &mut editor);
+        assert_eq!(tab.undo_count(), 2);
+        assert_eq!(tab.last_undo_group_stored_bytes(), Some(4096));
+        assert!(4096 < tab.text_len());
+        assert!(editor.buffer().eq_text(tab.document()));
+        tab.undo();
+        resync_large_rope(&mut editor, &tab);
+        assert!(editor.buffer().eq_text(tab.document()));
+        assert_eq!(tab.document().prefix_bytes(2), "ZY");
+        assert!(!tab.with_text(|text| text.contains(&clip)));
+
+        let before_delete = tab.document().char_at(0);
+        editor.buffer_mut().remove(0, 1);
+        editor.note_external_undo_edit(crate::editor::HistoryOpKind::Delete);
+        commit_large_raw(&mut tab, &mut editor);
+        assert_eq!(tab.last_undo_group_stored_bytes(), Some(1));
+        assert!(editor.buffer().eq_text(tab.document()));
+        assert_ne!(tab.document().char_at(0), before_delete);
+        tab.undo();
+        resync_large_rope(&mut editor, &tab);
+        assert!(editor.buffer().eq_text(tab.document()));
+        assert_eq!(tab.document().char_at(0), before_delete);
+
+        editor.set_cursor(crate::editor::ferrite::Cursor::new(0, 0));
+        editor.handle_tab_key(false);
+        commit_large_raw(&mut tab, &mut editor);
+        assert_eq!(tab.document().prefix_bytes(4), "    ");
+        assert_eq!(tab.last_undo_group_stored_bytes(), Some(4));
+        assert!(editor.buffer().eq_text(tab.document()));
+        tab.undo();
+        assert!(!tab.pending_undo_snapshot_is_some());
+        resync_large_rope(&mut editor, &tab);
+        assert!(editor.buffer().eq_text(tab.document()));
+        assert_ne!(tab.document().prefix_bytes(4), "    ");
     }
 }

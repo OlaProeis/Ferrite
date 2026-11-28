@@ -452,9 +452,10 @@ fn move_cursor_down(buffer: &TextBuffer, cursor: &mut Cursor) {
 
 /// Moves cursor up by one visual row, respecting word wrap.
 ///
-/// When word wrap is enabled, up/down should move by visual row rather than
-/// logical line. This function estimates the visual row position and moves
-/// accordingly.
+/// This is the fallback for callers that do not have a galley. It estimates
+/// rows by splitting the line into equal character counts, which drifts once
+/// words wrap at different lengths. The editor widget uses
+/// [`step_wrapped_vertical`] instead.
 ///
 /// # Arguments
 /// * `buffer` - The text buffer
@@ -515,8 +516,7 @@ pub fn move_cursor_up_visual(buffer: &TextBuffer, cursor: &mut Cursor, view: &Vi
 
 /// Moves cursor down by one visual row, respecting word wrap.
 ///
-/// When word wrap is enabled, up/down should move by visual row rather than
-/// logical line.
+/// Fallback for callers without a galley. See [`move_cursor_up_visual`].
 ///
 /// # Arguments
 /// * `buffer` - The text buffer
@@ -559,6 +559,154 @@ pub fn move_cursor_down_visual(buffer: &TextBuffer, cursor: &mut Cursor, view: &
             }
         }
     }
+}
+
+/// A caret on a wrapped line.
+///
+/// `prefer_next_row` is egui's wrap-boundary flag. The character index at the
+/// end of one visual row is the same index as the start of the next row.
+/// Painting that index with the flag clear draws the caret on the upper row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WrappedCursor {
+    pub column: usize,
+    pub prefer_next_row: bool,
+}
+
+/// One visual step inside a single logical line's galley.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WrappedVerticalStep {
+    /// The caret stays on this logical line.
+    SameLine(WrappedCursor),
+    /// The caret is already on the first visual row.
+    PreviousLine,
+    /// The caret is already on the last visual row.
+    NextLine,
+}
+
+/// Pixel x of a caret inside a galley, in galley space.
+pub(crate) fn caret_x_in_galley(
+    galley: &egui::Galley,
+    column: usize,
+    prefer_next_row: bool,
+) -> f32 {
+    let ccursor = egui::text::CCursor {
+        index: column,
+        prefer_next_row,
+    };
+    galley.pos_from_cursor(ccursor).min.x
+}
+
+/// Moves one visual row up or down inside `galley`, keeping `goal_x`.
+///
+/// `goal_x` is the pixel column from the first Up or Down in a run. Later
+/// steps must pass that same x, not the x of a row that clamped the caret.
+pub(crate) fn step_wrapped_vertical(
+    galley: &egui::Galley,
+    column: usize,
+    prefer_next_row: bool,
+    goal_x: f32,
+    up: bool,
+) -> WrappedVerticalStep {
+    if galley.rows.len() <= 1 {
+        return if up {
+            WrappedVerticalStep::PreviousLine
+        } else {
+            WrappedVerticalStep::NextLine
+        };
+    }
+
+    let row = row_for_column(galley, column, prefer_next_row);
+    if up {
+        if row == 0 {
+            WrappedVerticalStep::PreviousLine
+        } else {
+            WrappedVerticalStep::SameLine(cursor_on_row(galley, row - 1, goal_x))
+        }
+    } else if row + 1 >= galley.rows.len() {
+        WrappedVerticalStep::NextLine
+    } else {
+        WrappedVerticalStep::SameLine(cursor_on_row(galley, row + 1, goal_x))
+    }
+}
+
+/// Caret at `goal_x` on the first visual row.
+pub(crate) fn cursor_on_first_row(galley: &egui::Galley, goal_x: f32) -> WrappedCursor {
+    cursor_on_edge_row(galley, goal_x, false)
+}
+
+/// Caret at `goal_x` on the last visual row.
+pub(crate) fn cursor_on_last_row(galley: &egui::Galley, goal_x: f32) -> WrappedCursor {
+    cursor_on_edge_row(galley, goal_x, true)
+}
+
+/// Keeps a galley hit on a grapheme boundary without dropping wrap affinity
+/// when the index was already on one.
+pub(crate) fn with_snapped_column(
+    galley: &egui::Galley,
+    raw: WrappedCursor,
+    snapped: usize,
+) -> WrappedCursor {
+    if snapped == raw.column || galley.rows.is_empty() {
+        return WrappedCursor {
+            column: snapped,
+            prefer_next_row: raw.prefer_next_row && snapped == raw.column,
+        };
+    }
+    let ccursor = egui::text::CCursor {
+        index: snapped,
+        prefer_next_row: true,
+    };
+    let row = galley.layout_from_cursor(ccursor).row;
+    let row_start = row_char_start(galley, row);
+    WrappedCursor {
+        column: snapped,
+        prefer_next_row: row > 0 && snapped == row_start,
+    }
+}
+
+fn cursor_on_edge_row(galley: &egui::Galley, goal_x: f32, last: bool) -> WrappedCursor {
+    if galley.rows.is_empty() {
+        return WrappedCursor {
+            column: 0,
+            prefer_next_row: false,
+        };
+    }
+    let row = if last { galley.rows.len() - 1 } else { 0 };
+    cursor_on_row(galley, row, goal_x)
+}
+
+fn cursor_on_row(galley: &egui::Galley, row_idx: usize, goal_x: f32) -> WrappedCursor {
+    let row = &galley.rows[row_idx];
+    let column_in_row = row.char_at(goal_x - row.pos.x);
+    let column = row_char_start(galley, row_idx) + column_in_row;
+    // A hit in the middle of the row (including its first character) belongs
+    // to this row. A hit past the last glyph belongs at the end of this row,
+    // which is the same index as the start of the next one.
+    let prefer_next_row = column_in_row < row.char_count_excluding_newline();
+    WrappedCursor {
+        column,
+        prefer_next_row,
+    }
+}
+
+fn row_for_column(galley: &egui::Galley, column: usize, prefer_next_row: bool) -> usize {
+    let ccursor = egui::text::CCursor {
+        index: column,
+        prefer_next_row,
+    };
+    galley
+        .layout_from_cursor(ccursor)
+        .row
+        .min(galley.rows.len().saturating_sub(1))
+}
+
+fn row_char_start(galley: &egui::Galley, row_idx: usize) -> usize {
+    galley
+        .rows
+        .iter()
+        .take(row_idx)
+        .map(|row| row.char_count_including_newline())
+        .sum()
 }
 
 /// Moves cursor left by one word.
@@ -734,7 +882,7 @@ fn page_move(buffer: &TextBuffer, cursor: &mut Cursor, view: &mut ViewState, dir
 /// Paging derives its column from a proportional pixel offset, which can land
 /// between a base character and its combining mark. Inserting there would
 /// attach the mark to the typed text.
-fn snap_to_grapheme_boundary(buffer: &TextBuffer, line: usize, column: usize) -> usize {
+pub(crate) fn snap_to_grapheme_boundary(buffer: &TextBuffer, line: usize, column: usize) -> usize {
     let Some(text) = buffer.get_line(line) else {
         return column;
     };
@@ -1541,5 +1689,87 @@ mod tests {
             &mut view,
         );
         assert_eq!(buffer.to_string(), "HelloWorld");
+    }
+
+    fn layout_wrapped(text: &str, wrap_width: f32) -> std::sync::Arc<egui::Galley> {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        let mut galley = None;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            galley = Some(ui.ctx().fonts_mut(|fonts| {
+                fonts.layout(
+                    text.to_owned(),
+                    egui::FontId::monospace(14.0),
+                    egui::Color32::WHITE,
+                    wrap_width,
+                )
+            }));
+        });
+        galley.expect("wrapped galley")
+    }
+
+    fn wrap_width_after(prefix: &str) -> f32 {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        let mut width = 0.0;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            width = ui.ctx().fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap(
+                        prefix.to_owned(),
+                        egui::FontId::monospace(14.0),
+                        egui::Color32::WHITE,
+                    )
+                    .size()
+                    .x
+            }) + 1.0;
+        });
+        width
+    }
+
+    #[test]
+    fn step_wrapped_down_from_left_edge_uses_the_next_row() {
+        let galley = layout_wrapped("hi supercalifragilistic", wrap_width_after("hi "));
+        assert!(
+            galley.rows.len() >= 2,
+            "fixture should wrap, rows={}",
+            galley.rows.len()
+        );
+        let row1_start = galley.rows[0].glyphs.len();
+        let goal_x = caret_x_in_galley(&galley, 0, false);
+        let step = step_wrapped_vertical(&galley, 0, false, goal_x, false);
+
+        match step {
+            WrappedVerticalStep::SameLine(cursor) => {
+                assert_eq!(cursor.column, row1_start);
+                assert!(cursor.prefer_next_row);
+                let painted = caret_x_in_galley(&galley, cursor.column, cursor.prefer_next_row);
+                assert!(
+                    painted < 2.0,
+                    "caret should sit at the start of the next row, x={painted}"
+                );
+            }
+            other => panic!("expected to stay on the line, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn step_wrapped_down_then_up_restores_the_column() {
+        let galley = layout_wrapped("hi supercalifragilistic", wrap_width_after("hi "));
+        let column = 1;
+        assert!(galley.rows[0].glyphs.len() > column);
+        let goal_x = caret_x_in_galley(&galley, column, false);
+        let down = step_wrapped_vertical(&galley, column, false, goal_x, false);
+        let WrappedVerticalStep::SameLine(landed) = down else {
+            panic!("down should stay on the wrapped line, got {down:?}");
+        };
+        assert_ne!(landed.column, column);
+
+        let up =
+            step_wrapped_vertical(&galley, landed.column, landed.prefer_next_row, goal_x, true);
+        match up {
+            WrappedVerticalStep::SameLine(cursor) => assert_eq!(cursor.column, column),
+            other => panic!("up should return to column {column}, got {other:?}"),
+        }
     }
 }

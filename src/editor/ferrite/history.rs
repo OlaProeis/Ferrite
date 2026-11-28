@@ -17,8 +17,11 @@
 //!    (one group; no typing-run merge). Rendered/Split fenced code blocks instead
 //!    commit once on Done or focus-out (`record_source_commit`).
 //!
-//! Raw mode syncs the rope to `Tab.content` and records with
-//! [`EditHistory::record_with_meta`] so consecutive single-character inserts can merge.
+//! Raw mode journals [`EditOperation`]s at `insert` / `remove`. A dirty frame
+//! stores them with [`Tab::record_large_raw_edit`](crate::state::Tab::record_large_raw_edit)
+//! and shares the editor rope back onto the tab. That path does not build a
+//! document `String`. The ops go through [`EditHistory::record_with_meta`] so
+//! typing-run merge stays. Non-raw callers still diff a snapshot.
 //!
 //! # Features
 //! - Operation-based undo/redo (not state snapshots)
@@ -28,7 +31,6 @@
 //!   inserts on the same line when the gap is under [`UNDO_COALESCE_MS`]
 //! - Works on both `TextBuffer` (rope) and plain `String`
 
-#[cfg(test)]
 use crate::editor::ferrite::buffer::TextBuffer;
 
 /// Represents a single edit operation that can be undone or redone.
@@ -77,8 +79,7 @@ impl EditOperation {
         }
     }
 
-    /// Applies this operation to the given TextBuffer (used in tests).
-    #[cfg(test)]
+    /// Applies this operation to the given rope.
     pub fn apply(&self, buffer: &mut TextBuffer) {
         match self {
             Self::Insert { pos, text } => {
@@ -219,7 +220,6 @@ impl OperationGroup {
     }
 
     /// Applies the inverse of all operations in reverse order (for undo).
-    #[cfg(test)]
     fn undo(&self, buffer: &mut TextBuffer) {
         for op in self.operations.iter().rev() {
             op.inverse().apply(buffer);
@@ -227,7 +227,6 @@ impl OperationGroup {
     }
 
     /// Applies all operations in order (for redo).
-    #[cfg(test)]
     fn redo(&self, buffer: &mut TextBuffer) {
         for op in &self.operations {
             op.apply(buffer);
@@ -433,7 +432,6 @@ impl EditHistory {
     /// assert_eq!(buffer.to_string(), "Hello World");
     /// assert!(cursor_pos.is_some());
     /// ```
-    #[cfg(test)]
     pub fn undo(&mut self, buffer: &mut TextBuffer) -> Option<usize> {
         self.break_group();
         if let Some(group) = self.undo_stack.pop() {
@@ -483,7 +481,6 @@ impl EditHistory {
     /// assert_eq!(buffer.to_string(), "Hello World");
     /// assert!(cursor_pos.is_some());
     /// ```
-    #[cfg(test)]
     pub fn redo(&mut self, buffer: &mut TextBuffer) -> Option<usize> {
         self.break_group();
         if let Some(group) = self.redo_stack.pop() {
@@ -586,6 +583,25 @@ impl EditHistory {
     #[must_use]
     pub fn redo_count(&self) -> usize {
         self.redo_stack.len()
+    }
+
+    /// Byte length of the text stored in the newest undo group.
+    ///
+    /// Large-file tests use this to prove the group holds the edit, not the file.
+    #[cfg(test)]
+    #[must_use]
+    pub fn last_undo_group_stored_bytes(&self) -> Option<usize> {
+        self.undo_stack.last().map(|group| {
+            group
+                .operations
+                .iter()
+                .map(|op| match op {
+                    EditOperation::Insert { text, .. } | EditOperation::Delete { text, .. } => {
+                        text.len()
+                    }
+                })
+                .sum()
+        })
     }
 
     /// Closes the open typing run so the next record starts a new undo group.

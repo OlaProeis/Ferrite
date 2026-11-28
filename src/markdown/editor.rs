@@ -3318,7 +3318,8 @@ pub fn commit_pending_rendered_edits_for_tab(
         return false;
     }
 
-    let before = tab.content.clone();
+    let before = tab.materialize_text();
+    let mut content = before.clone();
     let editor_id = rendered_session::rendered_editor_id(tab.id);
     let source_epoch = tab.source_epoch();
 
@@ -3341,22 +3342,26 @@ pub fn commit_pending_rendered_edits_for_tab(
             .unwrap_or(false);
         if is_dirty {
             let mut edit_state = EditState::new();
-            if let Ok(doc) = cache::get_or_parse(&tab.content) {
-                seed_edit_state_for_active_block(&mut edit_state, &doc, active, &tab.content);
+            if let Ok(doc) = cache::get_or_parse(&content) {
+                seed_edit_state_for_active_block(&mut edit_state, &doc, active, &content);
             }
             let mut commit = |block: BlockRef, state: &mut rendered_session::BlockEditState| {
-                commit_session_block(ctx, block, state, &mut tab.content, &mut edit_state);
+                commit_session_block(ctx, block, state, &mut content, &mut edit_state);
             };
             session.commit_active(&mut commit);
         }
     }
 
-    commit_persisted_widget_edits(ctx, tab, editor_id, source_epoch);
+    commit_persisted_widget_edits(ctx, &mut content, editor_id, source_epoch);
 
     rendered_session::save_for_epoch_ctx(ctx, editor_id, source_epoch, session);
+    let changed = content != before;
+    if changed {
+        let _ = tab.install_text(content);
+    }
     tab.apply_rendered_commit_undo_entries(rendered_commit_undo::take_pending_commits(ctx));
 
-    tab.content != before
+    changed
 }
 
 /// Document text including in-progress rendered edits, without writing `tab.content`.
@@ -3384,7 +3389,8 @@ pub fn rendered_session_pending_text(
         return None;
     }
 
-    let mut content = tab.content.clone();
+    let original = tab.materialize_text();
+    let mut content = original.clone();
     if let Some(active) = session_dirty {
         if !matches!(active, BlockRef::TableCell { .. }) {
             // A preview on a copy of the content: the session itself is left as it was.
@@ -3404,7 +3410,7 @@ pub fn rendered_session_pending_text(
         }
     }
     overlay_persisted_widget_edits(ctx, &mut content, editor_id, source_epoch);
-    (content != tab.content).then_some(content)
+    (content != original).then_some(content)
 }
 
 /// Apply in-progress table and code-block widget buffers onto a content copy.
@@ -3507,7 +3513,7 @@ pub(crate) fn seed_dirty_table_cell(ctx: &egui::Context, tab: &crate::state::Tab
     use crate::markdown::parser::MarkdownNodeType;
     use crate::markdown::widgets::{TableData, TableEditState};
 
-    let doc = cache::get_or_parse(&tab.content).expect("parse table");
+    let doc = cache::get_or_parse(&tab.materialize_text()).expect("parse table");
     let table_node = doc
         .root
         .children
@@ -3562,7 +3568,8 @@ pub(crate) fn apply_rendered_session_live_frame(
     let mut session = rendered_session::load_for_epoch_ctx(ctx, editor_id, source_epoch);
 
     let mut wrote_content = false;
-    let before = tab.content.clone();
+    let before = tab.materialize_text();
+    let mut content = before.clone();
     // Only the active block is being typed into. Inactive blocks are committed
     // (and un-dirtied) when they close; a dirty inactive buffer is stale by
     // definition — its `line` may no longer point at the block it was seeded
@@ -3575,19 +3582,20 @@ pub(crate) fn apply_rendered_session_live_frame(
         .filter(|(_, s)| s.dirty);
     if let Some((block, state)) = live_block {
         let mut edit_state = EditState::new();
-        if let Ok(doc) = cache::get_or_parse(&tab.content) {
-            seed_edit_state_for_active_block(&mut edit_state, &doc, block, &tab.content);
+        if let Ok(doc) = cache::get_or_parse(&content) {
+            seed_edit_state_for_active_block(&mut edit_state, &doc, block, &content);
         }
         let rows_before = state.source_rows;
-        write_session_block_to_source(ctx, block, state, &mut tab.content, &mut edit_state);
+        write_session_block_to_source(ctx, block, state, &mut content, &mut edit_state);
         if state.source_rows != rows_before {
             // Keep the rows this write occupies for the next frame's write.
             rendered_session::save_ctx(ctx, editor_id, session);
         }
     }
-    write_modified_tables_through(ctx, tab, editor_id, source_epoch);
-    if tab.content != before {
+    write_modified_tables_through(ctx, &mut content, editor_id, source_epoch);
+    if content != before {
         wrote_content = true;
+        let _ = tab.install_text(content);
         tab.invalidate_modified_cache();
     }
 
@@ -3632,14 +3640,14 @@ pub fn finish_rendered_content_frame(
 
 fn write_modified_tables_through(
     ctx: &egui::Context,
-    tab: &mut crate::state::Tab,
+    content: &mut String,
     editor_id: egui::Id,
     source_epoch: u64,
 ) {
     use crate::markdown::parser::MarkdownNodeType;
     use crate::markdown::widgets::{TableData, TableEditState};
 
-    let Ok(doc) = cache::get_or_parse(&tab.content) else {
+    let Ok(doc) = cache::get_or_parse(content) else {
         return;
     };
     let mut tables = Vec::new();
@@ -3663,7 +3671,7 @@ fn write_modified_tables_through(
             continue;
         }
         let markdown = data.to_markdown();
-        update_table_in_source(&mut tab.content, start_line, end_line, &markdown);
+        update_table_in_source(content, start_line, end_line, &markdown);
     }
 }
 
@@ -3697,14 +3705,14 @@ fn persisted_code_block_pending(
 
 fn commit_persisted_widget_edits(
     ctx: &egui::Context,
-    tab: &mut crate::state::Tab,
+    content: &mut String,
     editor_id: egui::Id,
     source_epoch: u64,
 ) {
     use crate::markdown::parser::MarkdownNodeType;
     use crate::markdown::widgets::{CodeBlockData, TableData, TableEditState};
 
-    let Ok(doc) = cache::get_or_parse(&tab.content) else {
+    let Ok(doc) = cache::get_or_parse(content) else {
         return;
     };
 
@@ -3729,7 +3737,7 @@ fn commit_persisted_widget_edits(
                     return;
                 }
                 let markdown = data.to_markdown();
-                rendered_commit_undo::record_source_commit(ctx, &mut tab.content, |source| {
+                rendered_commit_undo::record_source_commit(ctx, content, |source| {
                     update_table_in_source(source, node.start_line, node.end_line, &markdown);
                 });
                 if let Some(mut edit) = edit {
@@ -3755,7 +3763,7 @@ fn commit_persisted_widget_edits(
                 }
                 let language = data.language.clone();
                 let code = data.code.clone();
-                rendered_commit_undo::record_source_commit(ctx, &mut tab.content, |source| {
+                rendered_commit_undo::record_source_commit(ctx, content, |source| {
                     update_code_block(source, node.start_line, node.end_line, &language, &code);
                 });
                 rendered_commit_undo::mark_break_after_commit(ctx);
@@ -10570,7 +10578,7 @@ mod tests {
         let content = "## FC-165b — Auth sequence diagram (`autonumber`)\n\nBody with <kbd>Ctrl</kbd>.\n\n### Press <kbd>Ctrl</kbd>+<kbd>S</kbd>\n";
         let ctx = egui::Context::default();
         let mut tab = Tab::new(7);
-        tab.content = content.to_string();
+        let _ = tab.install_text(content.to_string());
         tab.view_mode = crate::config::ViewMode::Rendered;
         let editor_id = rendered_editor_id(tab.id);
         let epoch = tab.source_epoch();
@@ -10596,7 +10604,7 @@ mod tests {
 
         let live = apply_rendered_session_live_frame(&ctx, &mut tab);
         assert!(!live.wrote_content, "no user edit → no write-through");
-        assert_eq!(tab.content, content);
+        assert!(tab.document_equals(&content));
 
         // Inactive-but-dirty block (stale) is never written either.
         let mut session = rendered_session::load_for_epoch_ctx(&ctx, editor_id, epoch);
@@ -10610,7 +10618,7 @@ mod tests {
         rendered_session::save_for_epoch_ctx(&ctx, editor_id, epoch, session);
         let live = apply_rendered_session_live_frame(&ctx, &mut tab);
         assert!(!live.wrote_content);
-        assert_eq!(tab.content, content);
+        assert!(tab.document_equals(&content));
     }
 
     #[test]
@@ -11142,7 +11150,7 @@ mod tests {
         crate::fonts::setup_fonts_lazy(&ctx);
 
         let mut tab = Tab::new(42);
-        tab.content = "hello".to_string();
+        let _ = tab.install_text("hello".to_string());
         tab.view_mode = ViewMode::Rendered;
 
         let editor_id = rendered_editor_id(tab.id);
@@ -11153,7 +11161,7 @@ mod tests {
         rendered_session::save_for_epoch_ctx(&ctx, editor_id, tab.source_epoch(), session);
 
         assert!(flush_rendered_edit_session(&ctx, &mut tab));
-        assert_eq!(tab.content, "hello world");
+        assert!(tab.document_equals("hello world"));
 
         let reloaded = rendered_session::load_for_epoch_ctx(&ctx, editor_id, tab.source_epoch());
         assert!(!reloaded.blocks.get(&block).map(|s| s.dirty).unwrap_or(true));
@@ -11193,6 +11201,17 @@ mod tests {
             let tab = state.active_tab_mut().expect("tab");
             assert!(commit_pending_rendered_edits_for_tab(&ctx, tab));
         }
+        {
+            let tab = state.active_tab().expect("tab");
+            assert!(
+                tab.materialize_text().contains("hello world"),
+                "rendered commit must land in the rope"
+            );
+            assert!(
+                tab.resident_document_string_bytes() < 64,
+                "rendered commit must not keep a parallel document string"
+            );
+        }
         state.save_active_tab().expect("save");
 
         let disk = std::fs::read_to_string(&temp_file).expect("read saved file");
@@ -11224,7 +11243,7 @@ mod tests {
 
         let (tab_id, table_line, epoch, mut table) = {
             let tab = state.active_tab().expect("tab");
-            let doc = cache::get_or_parse(&tab.content).expect("parse");
+            let doc = cache::get_or_parse(&tab.materialize_text()).expect("parse");
             let table_node = doc
                 .root
                 .children
@@ -11996,7 +12015,7 @@ mod tests {
             let mut state =
                 crate::state::AppState::with_settings(crate::config::Settings::default());
             let tab = state.active_tab_mut().expect("tab");
-            tab.content = content.to_string();
+            let _ = tab.install_text(content.to_string());
             tab.mark_saved();
             let mut harness = Self {
                 ctx,
@@ -12012,8 +12031,8 @@ mod tests {
             harness
         }
 
-        fn content(&self) -> &str {
-            &self.state.active_tab().expect("tab").content
+        fn content(&self) -> String {
+            self.state.active_tab().expect("tab").materialize_text()
         }
 
         fn active_block(&self) -> Option<rendered_session::BlockRef> {
@@ -12035,12 +12054,14 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show_inside(ctx, |ui| {
                         let source_epoch = tab.source_epoch();
-                        let output = MarkdownEditor::new(&mut tab.content)
+                        let mut text = tab.materialize_text();
+                        let output = MarkdownEditor::new(&mut text)
                             .mode(EditorMode::Rendered)
                             .font_size(14.0)
                             .source_epoch(source_epoch)
                             .id(rendered_session::rendered_editor_id(tab.id))
                             .show(ui);
+                        let _ = tab.install_text(text);
                         finish_rendered_content_frame(
                             ui.ctx(),
                             tab,
@@ -12153,11 +12174,11 @@ mod tests {
             editor.press(Key::Enter, egui::Modifiers::SHIFT);
             editor.type_text("Q");
             editor.idle(3);
-            assert_soft_break(editor.content(), "while editing");
+            assert_soft_break(&editor.content(), "while editing");
 
             editor.click_text("last");
             editor.idle(3);
-            assert_soft_break(editor.content(), "after leaving the block");
+            assert_soft_break(&editor.content(), "after leaving the block");
         }
     }
 
@@ -12251,11 +12272,12 @@ mod tests {
             editor.press(Key::Enter, egui::Modifiers::NONE);
             editor.idle(3);
 
-            let line_with_edit = editor
-                .content()
+            let content = editor.content();
+            let line_with_edit = content
                 .lines()
                 .find(|line| line.contains('Z'))
-                .unwrap_or_else(|| panic!("typed text lost ({needle}): {:?}", editor.content()));
+                .unwrap_or_else(|| panic!("typed text lost ({needle}): {content:?}"))
+                .to_string();
             // The click puts the caret inside the word, so the typed letter may split it.
             assert!(
                 line_with_edit.replace('Z', "").contains(needle),
@@ -12417,10 +12439,10 @@ mod tests {
         let block = BlockRef::Paragraph { line: 3 };
         let mut edit = |tab: &mut crate::state::Tab, text: &str| {
             live_write_frames(&ctx, tab, block, text, 3);
-            tab.content.clone()
+            tab.materialize_text()
         };
 
-        tab.content = "before\n\npara\n\nnext\n".to_string();
+        let _ = tab.install_text("before\n\npara\n\nnext\n".to_string());
         // Growing inserts lines; shrinking removes only the paragraph's own lines.
         assert_eq!(edit(tab, "pa\nra"), "before\n\npa\nra\n\nnext\n");
         assert_eq!(edit(tab, "pa\nra\nx"), "before\n\npa\nra\nx\n\nnext\n");

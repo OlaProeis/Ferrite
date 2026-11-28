@@ -18,10 +18,16 @@ On `0.3.2-experimental`. Not in the v0.3.1 tag.
 
 - **Raw editor line height** ([PR #204](https://github.com/OlaProeis/Ferrite/pull/204)) — Caret, selection, and line spacing follow the font's row height instead of a fixed 20px, so wrapped and unwrapped lines match and a larger font no longer overflows its row. Thanks [@AnneTheAgile](https://github.com/AnneTheAgile).
 - **Raw editor arrows, paging, and scrollbar** ([PR #203](https://github.com/OlaProeis/Ferrite/pull/203)) — Up on the first line and Down on the last line move to the line edges. Page Up/Down keep the caret on the same screen row. Arrow keys keep two lines of context. The scrollbar stays visible by default; Settings → Editor → **Always Show Scrollbar** restores the hover-only fade. Thanks [@AnneTheAgile](https://github.com/AnneTheAgile).
+- **Raw word wrap Up/Down** — With word wrap on, Up and Down move one visual row and keep the caret's pixel column. A short row no longer pulls the caret sideways, and Down from the left edge of a wrapped line reaches the next row. Left, Right, Home, End, a click, or typing starts a new column. See [`word-wrap.md`](docs/technical/editor/word-wrap.md).
 
 ### Changed
 
+- **Large-file memory** — A file at or above 1 MB lives in one rope (`Tab.document`). The raw editor shares that rope. Save, export, and an explicit copy still build a `String` and drop it. Large CSV, TSV, image, and PDF files skip the full-file fold and outline scans. Opening a large file asks mimalloc to return the decode buffers once, after the first frame. Snippet expansion reads the caret line instead of copying the file every frame (that copy was what kept commit near 400 MB after the purge). Release, Windows, `test_md/very_large_test_data.csv` (86 MB), about 10 seconds after launch: about 184 MB working set and 211 MB private with the file open, about 90 MB above an empty window (outline panel on: about 185 MB / 209 MB). Not 1× the file. See [`architecture.md`](docs/technical/editor/architecture.md).
 - **YAML parser (`serde_yaml` 0.9 → `serde_norway` 0.9.42)** — Replaced the abandoned `serde_yaml` crate. Frontmatter key order, the YAML tree viewer, Mermaid diagram titles, and locale files parse the same way. `rust-i18n` still brings its own `serde_yml`; that dependency is unchanged.
+
+### Documentation
+
+- **Third-party crate assessment** — A Windows build compiles about 541 crates. The write-up records what Ferrite actually calls, how many crate names leave the tree if that one dependency goes, and which slices are small enough to own. Nothing in `Cargo.toml` changed with this note. The first cuts, when we do them, are taking `krilla-svg` off the default build until PDF export Phase 4, deleting unused `poll-promise`, and turning off comrak's default `cli` and `syntect` features. egui, ropey, comrak's parser, PDF, the WebView, and the terminal stay. Full table: [`dependency-replacement-assessment.md`](docs/technical/planning/dependency-replacement-assessment.md). Related: [`ferro-packs.md`](../FrameWork/docs/ferro-packs.md) (editor and Mermaid extractions, and why egui stays), [`pdf-export-pipeline.md`](docs/technical/planning/pdf-export-pipeline.md), [`pdf-export.md`](docs/technical/viewers/pdf-export.md) (Phase 4 is why `krilla-svg` was added), [`serde-yaml-replacement.md`](docs/ai-workflow/prompts/serde-yaml-replacement.md), [`notify-8-upgrade.md`](docs/ai-workflow/prompts/notify-8-upgrade.md).
 
 ## [0.3.1] - 2026-11-11
 
@@ -258,6 +264,7 @@ Four QA rounds on Debian 13 / X11 logged `ISS-1` … `ISS-79`. Fixes landed in `
 
 ### Deferred
 
+- **Multi-window panic `working window must exist`** ([#214](https://github.com/OlaProeis/Ferrite/issues/214)) → **v0.3.2**. v0.3.1 aborts in `track_tab_activation` when the working-window id points at a window that is already gone (New Window, a focus change, or a closed secondary window). Reported on Xubuntu by [@animaone](https://github.com/animaone).
 - **LSP integration (entire epic)** → **v0.3.2+** — All phases (transport hardening, problems panel, hover, go-to-def, completion, `lsp` feature-flag removal) deferred from v0.3.1 to prioritize Mermaid wave 2 and multi-window. Code remains in-tree behind the `lsp` Cargo feature flag; Stats panel shows LSP as **Disabled**. Planning docs unchanged; [`lsp-problems-panel.md`](docs/technical/lsp/lsp-inline-diagnostics.md) not added.
 - **Word wrap toolbar/ribbon icon ([#145](https://github.com/OlaProeis/Ferrite/issues/145))** — Tier C; Alt+Z and command palette ship instead.
 - **Stats panel Phase 2** (manual font unload, clear Mermaid cache) — Tier C → v0.3.2.
@@ -671,7 +678,7 @@ strongly recommended.
 
 ## [0.2.6] - 2026-01-26
 
-> **Major Release:** Complete custom text editor (FerriteEditor) replacing egui's TextEdit, so 100MB+ files can be edited. This note originally said an 80MB file used ~80MB RAM. That figure is wrong: Raw view keeps the text more than once (measured ~370MB working set for an 82MB file in November 2026). v0.3.2 tracks the reduction. egui TextEdit used 460MB+ on a file of that size.
+> **Major Release:** Complete custom text editor (FerriteEditor) replacing egui's TextEdit, so 100MB+ files can be edited. This note originally said an 80MB file used ~80MB RAM. That figure was wrong for this release: Raw view kept the text more than once (measured ~370MB working set for an 82MB file in November 2026). The reduction is in [Unreleased](#unreleased). egui TextEdit used 460MB+ on a file of that size.
 
 ### Added
 

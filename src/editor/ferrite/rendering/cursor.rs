@@ -47,6 +47,9 @@ pub const CURSOR_BLINK_INTERVAL_MS: u64 = 500;
 /// * `wrap_width` - Width at which text wraps (ignored if wrap disabled)
 /// * `cursor_color` - Color for the cursor (should match theme)
 /// * `cursor_visible` - Whether the cursor should be drawn (for blink effect)
+/// * `prefer_next_row` - Draw a wrap-boundary index at the start of the next
+///   visual row. The end of one wrapped row and the start of the next share
+///   a character index.
 pub fn render_cursor(
     painter: &egui::Painter,
     buffer: &TextBuffer,
@@ -58,6 +61,7 @@ pub fn render_cursor(
     wrap_width: f32,
     cursor_color: Color32,
     cursor_visible: bool,
+    prefer_next_row: bool,
 ) {
     // Skip rendering if cursor is in hidden phase of blink cycle
     if !cursor_visible {
@@ -74,6 +78,7 @@ pub fn render_cursor(
             text_start_x,
             line_top_y,
             wrap_width,
+            prefer_next_row,
         )
     } else {
         calculate_unwrapped_cursor_position(
@@ -169,6 +174,7 @@ fn calculate_wrapped_cursor_position(
     text_start_x: f32,
     line_top_y: f32,
     wrap_width: f32,
+    prefer_next_row: bool,
 ) -> (f32, f32, f32) {
     let effective_wrap_width = if wrap_width > 0.0 {
         wrap_width
@@ -196,7 +202,10 @@ fn calculate_wrapped_cursor_position(
         // wrapped text cursor placement. The galley tracks which visual row
         // each character is on, and pos_from_cursor returns a rect whose
         // min.y accounts for the row offset within the galley.
-        let ccursor = egui::text::CCursor::new(cursor_col);
+        let ccursor = egui::text::CCursor {
+            index: cursor_col,
+            prefer_next_row,
+        };
         let cursor_rect = galley.pos_from_cursor(ccursor);
 
         // cursor_rect.min is relative to galley origin:
@@ -228,6 +237,7 @@ pub fn get_cursor_position(
     text_start_x: f32,
     line_top_y: f32,
     wrap_width: f32,
+    prefer_next_row: bool,
 ) -> (f32, f32, f32) {
     if view.is_wrap_enabled() {
         calculate_wrapped_cursor_position(
@@ -239,6 +249,7 @@ pub fn get_cursor_position(
             text_start_x,
             line_top_y,
             wrap_width,
+            prefer_next_row,
         )
     } else {
         calculate_unwrapped_cursor_position(

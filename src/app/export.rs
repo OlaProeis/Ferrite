@@ -33,7 +33,7 @@ impl FerriteApp {
             return;
         };
 
-        let content = tab.content.clone();
+        let content = tab.materialize_text();
         let source_path = tab.path.clone();
 
         let initial_dir = source_path
@@ -176,7 +176,7 @@ impl FerriteApp {
             return;
         };
 
-        let content = tab.content.clone();
+        let content = tab.materialize_text();
         let source_path = tab.path.clone();
 
         let initial_dir = source_path
@@ -297,7 +297,7 @@ impl FerriteApp {
             return;
         };
 
-        let content = tab.content.clone();
+        let content = tab.materialize_text();
         let source_path = tab.path.clone();
         let options = self.state.settings.pdf_export_options.clone();
         let theme = if options.use_theme_colors {
@@ -385,7 +385,7 @@ impl FerriteApp {
             return;
         };
 
-        let content = tab.content.clone();
+        let content = tab.materialize_text();
 
         // Copy HTML to clipboard
         match copy_html_to_clipboard(&content) {

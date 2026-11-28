@@ -12,36 +12,34 @@ This document defines the architectural principles and constraints for the Ferri
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                     Current (WRONG)                         │
+│              Current (v0.3.2 step 2) — rope only            │
 ├─────────────────────────────────────────────────────────────┤
-│  Tab.content: String                         (file size)    │
-│  pending_undo_snapshot: String               (file size)    │
-│  FerriteEditor.buffer: Rope                  (~1.2× file)   │
+│  Tab.document: TextBuffer (rope)     ← resident copy        │
+│  FerriteEditor.buffer: share() of that rope while showing   │
+│  undo baseline: share() of the rope, or none on Raw         │
 │                                                             │
-│  Measured 2026-11-12: 82MB CSV, Raw view, ~50 → ~370MB      │
-│  working set. Rendered view does not free the rope.        │
-│  v0.3.2: step 1 drops the snapshot; step 2 keeps the rope. │
-└─────────────────────────────────────────────────────────────┘
-
-┌─────────────────────────────────────────────────────────────┐
-│                     Target (CORRECT)                        │
-├─────────────────────────────────────────────────────────────┤
-│  FerriteEditor.buffer: Rope (80-100MB)  ← Single source     │
-│       ↓ on-demand (save only)                               │
-│  String conversion                                          │
+│  A file-sized String exists only for save, export, an      │
+│  explicit copy, or a scoped with_text / with_text_mut.      │
+│  It is dropped before the call returns.                     │
 │                                                             │
-│  Total: ~100MB for an 80MB file (rope overhead only)        │
+│  Before step 1 (2026-11-12): 82MB CSV, Raw, ~50 → ~370MB    │
+│  working set (string + snapshot + rope).                    │
+│  After step 3 (2026-11-19), ~10s after launch: 184MB        │
+│  working set / 211MB private, ~90MB above an empty window.  │
+│  One rope. Not 1.00× the file.                              │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 **Rules:**
-- `Tab.content: String` should be removed or made optional (only for non-Ferrite mode)
-- All content reads go through `TextBuffer` methods
+- `Tab.document` is the only long-lived document. `Tab.content` is gone.
+- While the raw editor is on screen it holds a `share()` of that rope and adopts the editor rope back after an edit.
+- All content reads go through `TextBuffer` methods, or a temporary `with_text` that is dropped before return.
 - String conversion (`to_string()`) only happens on:
   - File save
   - Export operations
   - Clipboard copy of entire document
-- **NEVER** call `buffer.to_string()` in per-frame code
+  - A caller that truly needs one contiguous `&str` for the duration of the call
+- **NEVER** call `buffer.to_string()` in per-frame code for a large file. A normal markdown rendered frame may build a temporary string for the WYSIWYG widgets and drop it before the frame returns. The large CSV grid must not.
 
 ### 2. Complexity Tiers
 
@@ -313,7 +311,7 @@ FerriteEditor {
 | Search matches | Capped at 1000 | ~24 bytes each |
 | Undo history | Configurable | Reduced for large files |
 
-**Target (v0.3.2 step 2):** one rope, about 100–130MB of buffer for an 80MB file, on top of the idle process. Not 1× the file, and not the ~370MB working set measured in Raw on 2026-11-12. See [`prd-v0.3.2-large-file-memory-step1.md`](../../ai-workflow/prds/prd-v0.3.2-large-file-memory-step1.md) and [`prd-v0.3.2-large-file-memory-step2.md`](../../ai-workflow/prds/prd-v0.3.2-large-file-memory-step2.md).
+**Now (v0.3.2 step 3, large Raw):** the rope is the only resident copy. The open path drops the decode buffers and calls `purge_allocator_caches()` once after the first frame, so mimalloc returns those arenas. Snippet detection reads the caret line, not a full-file `String` (that copy used to run every frame and the purge did not stick). Measured 2026-11-19, release build, default features (mimalloc), Windows, `test_md/very_large_test_data.csv` (86,169,227 bytes), sampled about 10 seconds after launch. Empty window: about 97 MB working set, 121 MB private. With the CSV open: **184 MB working set, 211 MB private**. Outline panel on: **185 MB working set, 209 MB private**. The extra commit is about **90 MB**, one rope. Not 1× the file. The instant after the purge is lower (about 168 / 197) and is not the steady number. See [`prd-v0.3.2-large-file-memory-step3.md`](../../ai-workflow/prds/prd-v0.3.2-large-file-memory-step3.md).
 
 ### Per-Frame Budget
 
@@ -340,15 +338,15 @@ FerriteEditor {
 - [x] Syntax highlighting: viewport-aware, per-line caching
 - [x] Search highlights: capped at 1000 matches
 
-### Phase 3: Remove Content Duplication ✅ (v0.2.6)
-- [x] `Tab.content` still exists but is synced lazily (not per-frame)
-- [x] Save/export get content from `Tab.content` (synced from editor buffer)
-- [x] FerriteEditor.buffer is the authoritative source during editing
-- [ ] *Future:* Make `Tab.content` optional for full memory optimization
+### Phase 3: Remove Content Duplication ✅ (v0.3.2 step 2)
+- [x] `Tab.content` removed. The tab stores `document: TextBuffer`.
+- [x] Save/export encode from the rope and drop the temporary bytes.
+- [x] The raw editor holds a `share()` of `Tab.document` and adopts that rope back after an edit.
+- [x] Raw undo is an edit journal applied to the rope. There is no string splice.
 
 ### Phase 4: Validate (v0.2.6, RAM row withdrawn)
 - [x] Test with 1MB, 10MB, 50MB, 80MB files
-- [ ] RAM usage: ~80MB for 80MB file (1x file size) — **not true.** Withdrawn 2026-11-12. Raw view of `test_md/very_large_test_data.csv` (82MB) sat near 370MB working set. The 1× row was marked done in error.
+- [ ] RAM usage: ~80MB for 80MB file (1x file size) — **not true.** Withdrawn 2026-11-12 (Raw view sat near 370MB working set). Re-measured 2026-11-19 after step 3, about 10 seconds after launch: the same CSV sits at about 184 MB working set and 211 MB private (about 90 MB above an empty window). That is one rope, not 1× the file.
 - [x] Frame time: Smooth 60fps scrolling
 - [x] See `docs/archive/release-qa/v0.2.6-manual-test-suite.md` for test coverage
 

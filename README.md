@@ -125,7 +125,7 @@ This transparency is intentional — I want others to learn from (and improve up
 
 > 📦 **v0.3.0:** **eframe / egui 0.34.2** platform refresh. **PDF + themed HTML export**. **Executable code blocks** (`▶ Run`). **Rendered edit session**. **Split-view scroll sync**. **User accent color**. **Mermaid** insert toolbar and flowchart polish. **Phosphor icons**. **Session recovery**. **Quick note workflow**. See [CHANGELOG.md](CHANGELOG.md) § 0.3.0.
 
-> 📦 **v0.2.6 Highlights:** Custom Editor Engine with virtual scrolling (a large file still uses more RAM than its size on disk; v0.3.2 reduces that), Multi-Cursor Editing, Code Folding, IME/CJK input improvements.
+> 📦 **v0.2.6 Highlights:** Custom Editor Engine with virtual scrolling, Multi-Cursor Editing, Code Folding, IME/CJK input improvements. On the v0.3.2 branch a large file stays one rope: the 86 MB CSV sits about 90 MB above an empty window, not 1× the file. See [CHANGELOG.md](CHANGELOG.md) § [Unreleased](CHANGELOG.md#unreleased).
 
 ## Features
 

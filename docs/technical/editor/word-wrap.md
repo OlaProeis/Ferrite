@@ -55,9 +55,10 @@ No toolbar icon (Tier C, deferred).
    - Positions cursor within wrapped galleys
    - Calculates correct visual row for cursor
 
-5. **Keyboard Navigation** (`src/editor/ferrite/input/keyboard.rs`)
-   - Visual row-based up/down navigation when wrap is enabled
-   - Maintains approximate column position across visual rows
+5. **Keyboard Navigation** (`src/editor/ferrite/input/keyboard.rs`, `editor.rs`)
+   - With wrap on, Up and Down step one galley row
+   - The first vertical move remembers the caret's pixel x; later Up/Down keep that x
+   - Left, Right, Home, End, a click, or typing drop the remembered x so the next vertical move starts from the new caret
 
 ## Data Structures
 
@@ -186,15 +187,25 @@ pub fn get_cursor_position(
     text_start_x: f32,
     line_top_y: f32,
     wrap_width: f32,
+    prefer_next_row: bool,
 ) -> (f32, f32, f32)  // Returns (x, y, height)
 ```
 
+`prefer_next_row` is the galley affinity for a caret that sits on a wrap boundary. `true` paints that index at the start of the next visual row. `false` paints it at the end of the row above.
+
 ## Visual Navigation
 
-Up/down arrow keys move by visual row when wrap is enabled:
-- If cursor is not on the first/last visual row of a line, it moves within the same logical line
-- If cursor is on first visual row, up moves to the last visual row of the previous line
-- If cursor is on last visual row, down moves to the first visual row of the next line
+With word wrap on, Up and Down use the same galley layout as the caret and the mouse. They do not estimate a character column from `line length / visual rows`.
+
+- The first Up or Down stores the caret's pixel x
+- The next vertical move lands on the row above or below at that x, including after a short row
+- Up from the first visual row of a line moves to the last visual row of the previous line
+- Down from the last visual row moves to the first visual row of the next line
+- Up on the first line goes to column 0 and keeps the stored x, so the next Down can restore it
+- Down on the last line goes to the line end and keeps the stored x
+- Left, Right, Home, End, Page Up/Down, a click, typing, or Tab clear the stored x
+
+The boundary between two wrapped rows is one character index. `prefer_next_row` tells the caret which row to paint. Page Up and Page Down still use their own scroll path.
 
 ## Scrollbar Integration
 
@@ -222,11 +233,10 @@ Word wrap tests cover:
 - Visual row conversion
 - Logical to visual row mapping
 
-See `src/editor/ferrite/view.rs` test module for comprehensive tests.
+See `src/editor/ferrite/view.rs` for wrap-info tests. `cargo test --bin ferrite wrapped_vertical` and `step_wrapped` cover the galley row step and the remembered pixel column.
 
 ## Future Improvements
 
-1. **Preferred Column Tracking**: Maintain x-position when moving between visual rows
-2. **Word Break Points**: Integrate with selection to select whole words
-3. **Zen Mode Integration**: Center wrapped content with configurable margins
-4. **Soft vs Hard Wrap**: Option for soft (display-only) vs hard (insert newlines) wrap
+1. **Word Break Points**: Integrate with selection to select whole words
+2. **Zen Mode Integration**: Center wrapped content with configurable margins
+3. **Soft vs Hard Wrap**: Option for soft (display-only) vs hard (insert newlines) wrap

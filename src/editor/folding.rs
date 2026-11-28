@@ -4,12 +4,46 @@
 //! - Markdown headings, code blocks, and lists
 //! - Indentation-based folding for JSON/YAML
 
+use super::TextBuffer;
 use crate::state::{FileType, FoldKind, FoldRegion, FoldState};
+
+trait LineSource {
+    fn len(&self) -> usize;
+    fn with_line<R>(&self, index: usize, f: impl FnOnce(&str) -> R) -> R;
+}
+
+struct StrLines<'a>(&'a [&'a str]);
+
+impl LineSource for StrLines<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn with_line<R>(&self, index: usize, f: impl FnOnce(&str) -> R) -> R {
+        f(self.0.get(index).copied().unwrap_or(""))
+    }
+}
+
+struct BufferLines<'a>(&'a TextBuffer);
+
+impl LineSource for BufferLines<'_> {
+    fn len(&self) -> usize {
+        self.0.logical_line_count()
+    }
+
+    fn with_line<R>(&self, index: usize, f: impl FnOnce(&str) -> R) -> R {
+        self.0.with_logical_line(index, f)
+    }
+}
 
 /// Detect all foldable regions in a document.
 ///
 /// This function analyzes the document content and returns fold regions
 /// based on the file type and enabled fold kinds.
+///
+/// Files under the large-file threshold keep this `&str` path. Larger files
+/// use [`detect_fold_regions_from_buffer`] so the scan does not allocate a
+/// document `String`.
 pub fn detect_fold_regions(
     content: &str,
     file_type: FileType,
@@ -18,40 +52,75 @@ pub fn detect_fold_regions(
     fold_lists: bool,
     fold_indentation: bool,
 ) -> FoldState {
-    let mut fold_state = FoldState::new();
     let lines: Vec<&str> = content.lines().collect();
+    detect_from_lines(
+        &StrLines(&lines),
+        file_type,
+        fold_headings,
+        fold_code_blocks,
+        fold_lists,
+        fold_indentation,
+    )
+}
 
-    if lines.is_empty() {
+/// Fold detection that reads rope lines one at a time.
+///
+/// Does not call [`TextBuffer::materialize_full_string`] and does not collect
+/// a `Vec<&str>` that would keep a document string alive.
+pub fn detect_fold_regions_from_buffer(
+    buffer: &TextBuffer,
+    file_type: FileType,
+    fold_headings: bool,
+    fold_code_blocks: bool,
+    fold_lists: bool,
+    fold_indentation: bool,
+) -> FoldState {
+    detect_from_lines(
+        &BufferLines(buffer),
+        file_type,
+        fold_headings,
+        fold_code_blocks,
+        fold_lists,
+        fold_indentation,
+    )
+}
+
+fn detect_from_lines<L: LineSource>(
+    lines: &L,
+    file_type: FileType,
+    fold_headings: bool,
+    fold_code_blocks: bool,
+    fold_lists: bool,
+    fold_indentation: bool,
+) -> FoldState {
+    let mut fold_state = FoldState::new();
+
+    if lines.len() == 0 {
         fold_state.mark_clean();
         return fold_state;
     }
 
     match file_type {
         FileType::Markdown => {
-            // Detect Markdown-specific folds
             if fold_headings {
-                detect_markdown_headings(&lines, &mut fold_state);
+                detect_markdown_headings(lines, &mut fold_state);
             }
             if fold_code_blocks {
-                detect_markdown_code_blocks(&lines, &mut fold_state);
+                detect_markdown_code_blocks(lines, &mut fold_state);
             }
             if fold_lists {
-                detect_markdown_lists(&lines, &mut fold_state);
+                detect_markdown_lists(lines, &mut fold_state);
             }
         }
         FileType::Json | FileType::Yaml | FileType::Toml => {
-            // Use indentation-based folding for structured files
             if fold_indentation {
-                detect_indentation_folds(&lines, &mut fold_state);
+                detect_indentation_folds(lines, &mut fold_state);
             }
         }
-        FileType::Csv | FileType::Tsv | FileType::Image | FileType::Pdf => {
-            // Tabular/image/PDF files don't support folding (flat structure)
-        }
+        FileType::Csv | FileType::Tsv | FileType::Image | FileType::Pdf => {}
         FileType::Unknown => {
-            // For unknown files, try indentation-based folding
             if fold_indentation {
-                detect_indentation_folds(&lines, &mut fold_state);
+                detect_indentation_folds(lines, &mut fold_state);
             }
         }
     }
@@ -90,20 +159,22 @@ fn get_heading_level(line: &str) -> Option<u8> {
 /// A heading fold region starts at the heading line and ends at:
 /// - The line before the next heading of same or higher level
 /// - Or the end of the document
-fn detect_markdown_headings(lines: &[&str], fold_state: &mut FoldState) {
+fn detect_markdown_headings<L: LineSource>(lines: &L, fold_state: &mut FoldState) {
     let mut headings: Vec<(usize, u8, String)> = Vec::new();
 
     // First pass: find all headings
-    for (line_num, line) in lines.iter().enumerate() {
-        if let Some(level) = get_heading_level(line) {
-            // Extract heading text for preview
-            let raw_title = line.trim_start_matches('#').trim();
-            let text = crate::markdown::strip_github_inline_html_plain(raw_title)
-                .chars()
-                .take(50)
-                .collect::<String>();
-            headings.push((line_num, level, text));
-        }
+    for line_num in 0..lines.len() {
+        lines.with_line(line_num, |line| {
+            if let Some(level) = get_heading_level(line) {
+                // Extract heading text for preview
+                let raw_title = line.trim_start_matches('#').trim();
+                let text = crate::markdown::strip_github_inline_html_plain(raw_title)
+                    .chars()
+                    .take(50)
+                    .collect::<String>();
+                headings.push((line_num, level, text));
+            }
+        });
     }
 
     // Second pass: determine fold regions for each heading
@@ -137,12 +208,7 @@ fn detect_markdown_headings(lines: &[&str], fold_state: &mut FoldState) {
         if end_line > *start_line {
             // Skip trailing empty lines
             let mut actual_end = end_line;
-            while actual_end > *start_line
-                && lines
-                    .get(actual_end)
-                    .map(|l| l.trim().is_empty())
-                    .unwrap_or(true)
-            {
+            while actual_end > *start_line && lines.with_line(actual_end, |l| l.trim().is_empty()) {
                 actual_end -= 1;
             }
 
@@ -173,43 +239,43 @@ fn is_code_fence(line: &str) -> Option<&str> {
 }
 
 /// Detect fenced code blocks as fold regions.
-fn detect_markdown_code_blocks(lines: &[&str], fold_state: &mut FoldState) {
+fn detect_markdown_code_blocks<L: LineSource>(lines: &L, fold_state: &mut FoldState) {
     let mut in_fence = false;
-    let mut fence_char: &str = "";
+    let mut fence_char: &'static str = "";
     let mut start_line = 0;
     let mut preview_text = String::new();
 
-    for (line_num, line) in lines.iter().enumerate() {
-        if let Some(fence) = is_code_fence(line) {
-            if !in_fence {
-                // Opening fence
-                in_fence = true;
-                fence_char = fence;
-                start_line = line_num;
-                // Extract language hint for preview
-                let after_fence = line.trim_start().trim_start_matches(fence).trim();
-                preview_text = if after_fence.is_empty() {
-                    "code".to_string()
-                } else {
-                    after_fence.chars().take(20).collect()
-                };
-            } else if line.trim_start().starts_with(fence_char) {
-                // Closing fence (must match opening fence type)
-                in_fence = false;
+    for line_num in 0..lines.len() {
+        lines.with_line(line_num, |line| {
+            if let Some(fence) = is_code_fence(line) {
+                // `is_code_fence` returns a static marker, not a slice of `line`.
+                let marker: &'static str = if fence.starts_with('`') { "```" } else { "~~~" };
+                if !in_fence {
+                    in_fence = true;
+                    fence_char = marker;
+                    start_line = line_num;
+                    let after_fence = line.trim_start().trim_start_matches(marker).trim();
+                    preview_text = if after_fence.is_empty() {
+                        "code".to_string()
+                    } else {
+                        after_fence.chars().take(20).collect()
+                    };
+                } else if line.trim_start().starts_with(fence_char) {
+                    in_fence = false;
 
-                // Create fold region if there's content
-                if line_num > start_line {
-                    let region = FoldRegion::with_preview(
-                        fold_state.next_id(),
-                        start_line,
-                        line_num,
-                        FoldKind::CodeBlock,
-                        format!("```{}", preview_text),
-                    );
-                    fold_state.add_region(region);
+                    if line_num > start_line {
+                        let region = FoldRegion::with_preview(
+                            fold_state.next_id(),
+                            start_line,
+                            line_num,
+                            FoldKind::CodeBlock,
+                            format!("```{}", preview_text),
+                        );
+                        fold_state.add_region(region);
+                    }
                 }
             }
-        }
+        });
     }
 }
 
@@ -246,62 +312,64 @@ fn get_list_indent(line: &str) -> Option<usize> {
 }
 
 /// Detect nested list hierarchies as fold regions.
-fn detect_markdown_lists(lines: &[&str], fold_state: &mut FoldState) {
-    let mut list_starts: Vec<(usize, usize, String)> = Vec::new(); // (line, indent, preview)
+fn detect_markdown_lists<L: LineSource>(lines: &L, fold_state: &mut FoldState) {
+    for line_num in 0..lines.len() {
+        let Some(indent) = lines.with_line(line_num, get_list_indent) else {
+            continue;
+        };
+        let preview = lines.with_line(line_num, |line| {
+            line.trim().chars().take(40).collect::<String>()
+        });
 
-    for (line_num, line) in lines.iter().enumerate() {
-        if let Some(indent) = get_list_indent(line) {
-            // This is a list item
-            let preview = line.trim().chars().take(40).collect::<String>();
+        let mut end_line = line_num;
+        let mut has_nested = false;
 
-            // Check for nested content following this list item
-            let mut end_line = line_num;
-            let mut has_nested = false;
-
-            for (future_idx, future_line) in lines.iter().enumerate().skip(line_num + 1) {
+        for future_idx in (line_num + 1)..lines.len() {
+            let action = lines.with_line(future_idx, |future_line| {
                 let future_trimmed = future_line.trim();
-
                 if future_trimmed.is_empty() {
-                    // Empty line might be within list continuation
-                    continue;
+                    return ListLook::Skip;
                 }
-
                 let future_indent = future_line.len() - future_trimmed.len();
-
-                // Check if this is a nested list item or continuation
                 if let Some(nested_indent) = get_list_indent(future_line) {
                     if nested_indent > indent {
-                        // Nested list item
-                        has_nested = true;
-                        end_line = future_idx;
-                    } else if nested_indent <= indent {
-                        // Same or parent level list item - end here
-                        break;
+                        ListLook::Nested
+                    } else {
+                        ListLook::Stop
                     }
                 } else if future_indent > indent {
-                    // Continuation content (indented text)
+                    ListLook::Nested
+                } else {
+                    ListLook::Stop
+                }
+            });
+            match action {
+                ListLook::Skip => {}
+                ListLook::Nested => {
                     has_nested = true;
                     end_line = future_idx;
-                } else {
-                    // Not part of this list item
-                    break;
                 }
-            }
-
-            // Only create fold if there's nested content
-            if has_nested && end_line > line_num {
-                let region = FoldRegion::with_preview(
-                    fold_state.next_id(),
-                    line_num,
-                    end_line,
-                    FoldKind::List,
-                    preview.clone(),
-                );
-                list_starts.push((line_num, indent, preview));
-                fold_state.add_region(region);
+                ListLook::Stop => break,
             }
         }
+
+        if has_nested && end_line > line_num {
+            let region = FoldRegion::with_preview(
+                fold_state.next_id(),
+                line_num,
+                end_line,
+                FoldKind::List,
+                preview,
+            );
+            fold_state.add_region(region);
+        }
     }
+}
+
+enum ListLook {
+    Skip,
+    Nested,
+    Stop,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -316,49 +384,54 @@ fn get_indentation(line: &str) -> usize {
 /// Detect indentation-based fold regions.
 ///
 /// Creates fold regions for lines that have more-indented content following them.
-fn detect_indentation_folds(lines: &[&str], fold_state: &mut FoldState) {
+fn detect_indentation_folds<L: LineSource>(lines: &L, fold_state: &mut FoldState) {
     let mut i = 0;
 
     while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
+        let (is_empty, current_indent, preview) = lines.with_line(i, |line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                (true, 0, String::new())
+            } else {
+                (
+                    false,
+                    get_indentation(line),
+                    trimmed.chars().take(50).collect::<String>(),
+                )
+            }
+        });
 
-        // Skip empty lines
-        if trimmed.is_empty() {
+        if is_empty {
             i += 1;
             continue;
         }
 
-        let current_indent = get_indentation(line);
-
-        // Look ahead to see if there's more-indented content
         let mut end_line = i;
         let mut found_nested = false;
 
         for j in (i + 1)..lines.len() {
-            let future_line = lines[j];
-            let future_trimmed = future_line.trim();
-
-            // Skip empty lines but don't end the fold
-            if future_trimmed.is_empty() {
-                continue;
-            }
-
-            let future_indent = get_indentation(future_line);
-
-            if future_indent > current_indent {
-                // More indented - part of this fold
-                found_nested = true;
-                end_line = j;
-            } else {
-                // Same or less indented - end of fold
-                break;
+            let action = lines.with_line(j, |future_line| {
+                let future_trimmed = future_line.trim();
+                if future_trimmed.is_empty() {
+                    return ListLook::Skip;
+                }
+                if get_indentation(future_line) > current_indent {
+                    ListLook::Nested
+                } else {
+                    ListLook::Stop
+                }
+            });
+            match action {
+                ListLook::Skip => {}
+                ListLook::Nested => {
+                    found_nested = true;
+                    end_line = j;
+                }
+                ListLook::Stop => break,
             }
         }
 
-        // Create fold region if there's nested content
         if found_nested && end_line > i {
-            let preview = trimmed.chars().take(50).collect::<String>();
             let region = FoldRegion::with_preview(
                 fold_state.next_id(),
                 i,
@@ -451,5 +524,22 @@ mod tests {
         assert!(regions
             .iter()
             .any(|r| matches!(r.kind, FoldKind::Indentation)));
+    }
+
+    #[test]
+    fn rope_folds_match_str_lines() {
+        let content = "# Title\n\nSome content\n\n## Section\n\n- item\n  - nested\n\n```rust\nlet x = 1;\n```\n";
+        let from_str = detect_fold_regions(content, FileType::Markdown, true, true, true, true);
+        let buffer = crate::editor::TextBuffer::from_string(content);
+        let from_rope =
+            detect_fold_regions_from_buffer(&buffer, FileType::Markdown, true, true, true, true);
+        let project = |state: &FoldState| {
+            state
+                .regions()
+                .iter()
+                .map(|r| (r.start_line, r.end_line, r.kind, r.preview_text.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(project(&from_str), project(&from_rope));
     }
 }

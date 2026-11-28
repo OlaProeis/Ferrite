@@ -292,6 +292,23 @@ impl FrontmatterPanel {
         }
     }
 
+    /// Large documents are not copied into the panel.
+    ///
+    /// Clears any previously retained body so mimalloc can return it.
+    pub fn skip_large_document(&mut self, tab_id: usize, content_version: u64) {
+        let key = (tab_id, content_version);
+        if self.cached_key == Some(key) && self.current_content.is_empty() {
+            return;
+        }
+        self.cached_key = Some(key);
+        self.current_content.clear();
+        self.current_content.shrink_to_fit();
+        self.fields.clear();
+        self.new_tag_bufs.clear();
+        self.parse_error = None;
+        self.has_frontmatter = false;
+    }
+
     /// Render frontmatter content inside a parent UI (e.g. outline panel tab).
     pub fn show_content(&mut self, ui: &mut Ui, is_dark: bool) -> FrontmatterPanelOutput {
         let mut output = FrontmatterPanelOutput::default();

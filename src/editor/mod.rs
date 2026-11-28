@@ -19,8 +19,9 @@ mod widget;
 // Re-export Ferrite editor types
 #[allow(unused_imports)] // consumed when editors call `record_with_meta`
 pub use ferrite::{
-    compute_edit_ops, history_op_kind_for_insert_text, history_record_meta_for_ops, EditHistory,
-    HistoryOpKind, HistoryRecordMeta, UNDO_COALESCE_MS,
+    compute_edit_ops, full_string_materializations, history_op_kind_for_insert_text,
+    history_record_meta_for_ops, EditHistory, HistoryOpKind, HistoryRecordMeta, JournaledEdit,
+    TextBuffer, UNDO_COALESCE_MS,
 };
 
 // Re-export other editor types
@@ -31,8 +32,8 @@ pub use minimap::{
     SPLIT_SYNC_FOOTER_HEIGHT,
 };
 pub use outline::{
-    extract_outline, extract_outline_for_file, ContentType, DocumentOutline, OutlineItem,
-    OutlineType, StructuredStats,
+    extract_outline, extract_outline_for_file, outline_for_tab, ContentType, DocumentOutline,
+    OutlineItem, OutlineType, StructuredStats,
 };
 pub use stats::{DocumentStats, TextStats};
 pub use widget::{EditorWidget, SearchHighlights};

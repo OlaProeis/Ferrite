@@ -727,7 +727,7 @@ impl FerriteApp {
             // Clear the default/restored empty tab if we're opening files
             if self.state.tab_count() == 1 {
                 if let Some(tab) = self.state.active_tab() {
-                    if tab.path.is_none() && tab.content.is_empty() {
+                    if tab.path.is_none() && tab.text_is_empty() {
                         // Remove the empty default tab since we're opening specific files
                         let tab_id = tab.id;
                         self.state.close_tab(0);
@@ -1185,83 +1185,84 @@ impl FerriteApp {
             }
         };
 
-        // Get cursor position (in characters)
-        let cursor_char = tab.cursors.primary().head;
+        // The caret word is enough. A full-document copy here ran twice a
+        // frame while snippets are on (the default) and mimalloc kept the
+        // arena after the one-shot large-file purge.
+        let cursor_char = tab.cursors.primary().head.min(tab.document().len());
+        if cursor_char == 0 {
+            return false;
+        }
+        let prev = tab.document().rope().char(cursor_char - 1);
+        if prev != ' ' && prev != '\t' {
+            return false;
+        }
 
-        // Convert to byte position for snippet detection
-        let cursor_byte = tab
-            .content
+        let (line_idx, col) = tab.document().char_to_line_col(cursor_char);
+        let Some(line) = tab.document().get_line(line_idx) else {
+            return false;
+        };
+        let line_str = line.as_ref();
+        let cursor_byte_in_line = line_str
             .char_indices()
-            .nth(cursor_char)
+            .nth(col)
             .map(|(byte_idx, _)| byte_idx)
-            .unwrap_or(tab.content.len());
+            .unwrap_or(line_str.len());
+        if cursor_byte_in_line == 0 {
+            return false;
+        }
+        let before_trigger_byte = cursor_byte_in_line - prev.len_utf8();
+        let mut window_start = before_trigger_byte.saturating_sub(128);
+        while window_start > 0 && !line_str.is_char_boundary(window_start) {
+            window_start -= 1;
+        }
+        let relative = before_trigger_byte - window_start;
+        let window = &line_str[window_start..cursor_byte_in_line];
+        let Some(mut snippet_match) =
+            find_trigger_at_cursor(window, relative, &self.snippet_manager)
+        else {
+            return false;
+        };
+        let line_start_byte = tab
+            .document()
+            .char_to_byte(tab.document().line_to_char(line_idx));
+        let base = line_start_byte + window_start;
+        snippet_match.start += base;
+        snippet_match.end += base;
+        drop(line);
 
-        // Check if the last character is a space or tab (trigger character)
-        let content = &tab.content;
-        if cursor_byte == 0 || cursor_byte > content.len() {
+        let content = tab.materialize_text();
+        if snippet_match.end > content.len() {
             return false;
         }
 
-        // Get the character just before cursor
-        let trigger_char = content[..cursor_byte].chars().last();
-        let is_trigger_char = matches!(trigger_char, Some(' ') | Some('\t'));
+        // apply_snippet keeps the suffix; keep only the expansion, then the
+        // trigger character and the rest of the document (same as before).
+        let (new_content, new_cursor_byte) = apply_snippet(&content, &snippet_match);
+        let final_content = format!(
+            "{}{}",
+            &new_content[..new_cursor_byte],
+            &content[snippet_match.end..]
+        );
+        let final_cursor_byte = new_cursor_byte + 1; // +1 for the space/tab
+        let final_cursor_char = final_content[..final_cursor_byte.min(final_content.len())]
+            .chars()
+            .count();
 
-        if !is_trigger_char {
-            return false;
-        }
-
-        // Position before the space/tab
-        let before_trigger_byte = cursor_byte - 1;
-
-        // Look for snippet trigger
-        if let Some(snippet_match) =
-            find_trigger_at_cursor(content, before_trigger_byte, &self.snippet_manager)
-        {
-            // Apply the snippet expansion
-            let (new_content, new_cursor_byte) = apply_snippet(content, &snippet_match);
-
-            // Add back the trigger character (space/tab)
-            let final_content = format!(
-                "{}{}",
-                &new_content[..new_cursor_byte],
-                &content[before_trigger_byte..]
+        if let Some(tab) = self.state.tab_mut(tab_index) {
+            let old_content = tab.materialize_text();
+            let old_cursor = tab.cursors.primary().head;
+            tab.stage_document_text(final_content);
+            tab.cursors.set_single(Selection::cursor(final_cursor_char));
+            tab.sync_cursor_from_primary();
+            tab.record_edit(old_content, old_cursor);
+            tab.mark_content_edited();
+            debug!(
+                "Snippet expanded: '{}' -> '{}' (cursor at {})",
+                snippet_match.trigger, snippet_match.expansion, final_cursor_char
             );
-            let final_cursor_byte = new_cursor_byte + 1; // +1 for the space/tab
-
-            // Convert new cursor position back to character position
-            let final_cursor_char = final_content[..final_cursor_byte.min(final_content.len())]
-                .chars()
-                .count();
-
-            // Update the tab content
-            if let Some(tab) = self.state.tab_mut(tab_index) {
-                // Record the edit for undo (use old content and old cursor)
-                let old_content = tab.content.clone();
-                let old_cursor = tab.cursors.primary().head;
-
-                // Update content
-                tab.content = final_content;
-
-                // Update cursor position
-                tab.cursors.set_single(Selection::cursor(final_cursor_char));
-                tab.sync_cursor_from_primary();
-
-                // Record the edit for undo/redo
-                tab.record_edit(old_content, old_cursor);
-
-                // Mark as modified
-                tab.mark_content_edited();
-
-                debug!(
-                    "Snippet expanded: '{}' -> '{}' (cursor at {})",
-                    snippet_match.trigger, snippet_match.expansion, final_cursor_char
-                );
-            }
-
-            return true;
         }
 
-        false
+        true
     }
 
     // ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
@@ -1395,7 +1396,7 @@ impl FerriteApp {
                         i,
                         tab.id,
                         tab.path.clone(),
-                        tab.content.clone(),
+                        tab.materialize_text(),
                         tab.disk_content_hash(),
                     ));
                 }
@@ -1777,13 +1778,19 @@ impl FerriteApp {
                 )
                 .show_separator_line(false)
                 .show_inside(ui, |ui| {
-                    // Get formatting state for active editor
-                    let formatting_state = self.state.active_tab().map(|tab| {
-                        get_formatting_state_for(
-                            &tab.content,
-                            tab.cursor_position.0,
-                            tab.cursor_position.1,
-                        )
+                    // Formatting state scans the whole document. Large files skip
+                    // it so the ribbon does not rebuild an 80 MB String every frame
+                    // (mimalloc would keep that arena after the one-shot open purge).
+                    let formatting_state = self.state.active_tab().and_then(|tab| {
+                        if tab.is_memory_large() {
+                            None
+                        } else {
+                            Some(get_formatting_state_for(
+                                &tab.materialize_text(),
+                                tab.cursor_position.0,
+                                tab.cursor_position.1,
+                            ))
+                        }
                     });
 
                     // Get file type for adaptive toolbar
@@ -1981,9 +1988,16 @@ impl FerriteApp {
                 if let Some(tab) = self.state.active_tab() {
                     let tab_id = tab.id;
                     let ver = tab.content_version();
-                    let content_ref: &str = &tab.content;
-                    self.frontmatter_panel
-                        .update_from_content_versioned(content_ref, tab_id, ver);
+                    if tab.is_memory_large() {
+                        self.frontmatter_panel.skip_large_document(tab_id, ver);
+                    } else {
+                        let content_ref: &str = &tab.materialize_text();
+                        self.frontmatter_panel.update_from_content_versioned(
+                            content_ref,
+                            tab_id,
+                            ver,
+                        );
+                    }
                 }
             }
 
@@ -2030,7 +2044,7 @@ impl FerriteApp {
             // Handle frontmatter edits from the outline panel's frontmatter tab
             if let Some(new_content) = outline_output.frontmatter_new_content {
                 if let Some(tab) = self.state.active_tab_mut() {
-                    tab.content = new_content;
+                    let _ = tab.install_text(new_content);
                     tab.notify_external_content_change();
                 }
             }
@@ -2296,7 +2310,7 @@ impl FerriteApp {
                     let content = self
                         .state
                         .active_tab()
-                        .map(|t| t.content.clone())
+                        .map(|t| t.materialize_text())
                         .unwrap_or_default();
 
                     if let Some(tab) = self.state.active_tab_mut() {
@@ -2834,7 +2848,7 @@ impl eframe::App for FerriteApp {
         let (pre_render_content, pre_render_cursor) = if auto_close_enabled {
             self.state
                 .active_tab()
-                .map(|tab| (tab.content.clone(), tab.cursors.primary().head))
+                .map(|tab| (tab.materialize_text(), tab.cursors.primary().head))
                 .unwrap_or_default()
         } else {
             (String::new(), 0)
@@ -2903,6 +2917,15 @@ impl eframe::App for FerriteApp {
         }
 
         self.track_tab_activation();
+
+        // One purge per large open, after this frame's fold and outline work
+        // has dropped its temporaries. Later frames of the same document do
+        // not purge. Small files never set the flag.
+        if self.state.take_large_open_purges() {
+            crate::log_memory("large-file open settled");
+            crate::purge_allocator_caches();
+            crate::log_memory("large-file open after purge");
+        }
     }
 
     /// Called each time the UI needs repainting.
@@ -2975,12 +2998,12 @@ impl eframe::App for FerriteApp {
         };
         if needs_cjk {
             if let Some(tab) = self.state.active_tab() {
-                let _ = self.load_cjk_fonts_for_content(ctx, &tab.content);
+                let _ = self.load_cjk_fonts_for_content(ctx, &tab.materialize_text());
             }
         }
         if needs_complex {
             if let Some(tab) = self.state.active_tab() {
-                let _ = self.load_complex_script_fonts_for_content(ctx, &tab.content);
+                let _ = self.load_complex_script_fonts_for_content(ctx, &tab.materialize_text());
             }
         }
 
@@ -3177,13 +3200,14 @@ impl eframe::App for FerriteApp {
             if deferred_cjk {
                 log::debug!("Deferred CJK check: loading fonts for newly opened file");
                 if let Some(tab) = self.state.active_tab() {
-                    let _ = self.load_cjk_fonts_for_content(ctx, &tab.content);
+                    let _ = self.load_cjk_fonts_for_content(ctx, &tab.materialize_text());
                 }
             }
             if deferred_complex {
                 log::debug!("Deferred complex script check: loading fonts for newly opened file");
                 if let Some(tab) = self.state.active_tab() {
-                    let _ = self.load_complex_script_fonts_for_content(ctx, &tab.content);
+                    let _ =
+                        self.load_complex_script_fonts_for_content(ctx, &tab.materialize_text());
                 }
             }
         }
@@ -3462,7 +3486,7 @@ mod rendered_commit_point_tests {
         let tab_id = state.active_tab().expect("tab").id;
         {
             let tab = state.active_tab_mut().expect("tab");
-            tab.content = "| H |\n|---|\n| More |\n".to_string();
+            let _ = tab.install_text("| H |\n|---|\n| More |\n".to_string());
             tab.view_mode = ViewMode::Rendered;
             tab.mark_saved();
             seed_dirty_table_cell(&ctx, tab, "MorXe");
@@ -3473,7 +3497,7 @@ mod rendered_commit_point_tests {
             assert!(commit_pending_rendered_edits_for_tab(&ctx, tab));
         }
         let session = state.capture_session_state();
-        let content = state.tab_by_id(tab_id).expect("tab").content.clone();
+        let content = state.tab_by_id(tab_id).expect("tab").materialize_text();
         assert!(
             content.contains("MorXe"),
             "session snapshot must see the cell edit, got {content:?}"
@@ -3491,7 +3515,7 @@ mod rendered_commit_point_tests {
         let tab_id = state.active_tab().expect("tab").id;
         {
             let tab = state.active_tab_mut().expect("tab");
-            tab.content = "hello".to_string();
+            let _ = tab.install_text("hello".to_string());
             tab.view_mode = ViewMode::Rendered;
             let editor_id = rendered_editor_id(tab.id);
             let mut session = RenderedEditSession::new();
@@ -3505,9 +3529,12 @@ mod rendered_commit_point_tests {
         if let Some(tab) = state.active_tab_mut() {
             assert!(commit_pending_rendered_edits_for_tab(&ctx, tab));
             assert_eq!(tab.toggle_view_mode(), ViewMode::Raw);
-            assert_eq!(tab.content, "hello world");
+            assert!(tab.document_equals("hello world"));
         }
-        assert_eq!(state.tab_by_id(tab_id).expect("tab").content, "hello world");
+        assert!(state
+            .tab_by_id(tab_id)
+            .expect("tab")
+            .document_equals("hello world"));
     }
 
     #[test]
@@ -3519,7 +3546,7 @@ mod rendered_commit_point_tests {
         state.set_active_tab(0);
         {
             let tab = state.tab_by_id_mut(first_id).expect("first");
-            tab.content = "hello".to_string();
+            let _ = tab.install_text("hello".to_string());
             tab.view_mode = ViewMode::Rendered;
             let editor_id = rendered_editor_id(tab.id);
             let mut session = RenderedEditSession::new();
@@ -3538,7 +3565,7 @@ mod rendered_commit_point_tests {
         assert!(state
             .tab_by_id(first_id)
             .expect("previous")
-            .content
+            .materialize_text()
             .contains("hello switched"));
     }
 
@@ -3548,7 +3575,7 @@ mod rendered_commit_point_tests {
         let mut state = AppState::new();
         {
             let tab = state.active_tab_mut().expect("tab");
-            tab.content = "hello".to_string();
+            let _ = tab.install_text("hello".to_string());
             tab.view_mode = ViewMode::Rendered;
             let editor_id = rendered_editor_id(tab.id);
             let mut session = RenderedEditSession::new();
@@ -3560,6 +3587,6 @@ mod rendered_commit_point_tests {
         let tab = state.active_tab().expect("tab");
         let pending = crate::markdown::rendered_session_pending_text(&ctx, tab);
         assert_eq!(pending.as_deref(), Some("hello world"));
-        assert_eq!(tab.content, "hello");
+        assert!(tab.document_equals("hello"));
     }
 }

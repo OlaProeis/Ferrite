@@ -6,6 +6,20 @@
 
 use ropey::Rope;
 use std::borrow::Cow;
+use std::cell::Cell;
+
+thread_local! {
+    /// Counts full-rope `to_string` conversions on this thread.
+    ///
+    /// The large-file raw path must not bump this when creating or resyncing an editor.
+    static FULL_STRING_MATERIALIZATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many times [`TextBuffer::materialize_full_string`] has run on this thread.
+#[must_use]
+pub fn full_string_materializations() -> u64 {
+    FULL_STRING_MATERIALIZATIONS.with(Cell::get)
+}
 
 /// A text buffer backed by a rope data structure for efficient large-file editing.
 ///
@@ -17,6 +31,94 @@ use std::borrow::Cow;
 #[derive(Debug, Clone)]
 pub struct TextBuffer {
     rope: Rope,
+    /// When set, `insert` / `remove` append the edit (char pos, byte pos, text).
+    ///
+    /// Large raw files turn this on so `Tab.content` can be spliced without
+    /// `Rope::to_string()`. Small files leave it off and keep snapshot undo.
+    edit_journal: Option<Vec<JournaledEdit>>,
+}
+
+/// One rope mutation captured for large-file raw undo.
+///
+/// `pos` is a char index. `byte_pos` is the UTF-8 offset in the buffer **before**
+/// this edit, so the same value is a valid splice index in `Tab.content` when
+/// the string still matches the rope and edits are applied in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournaledEdit {
+    /// Text inserted at `pos`.
+    Insert {
+        /// Char index.
+        pos: usize,
+        /// Byte index before the insert.
+        byte_pos: usize,
+        /// Inserted text.
+        text: String,
+    },
+    /// Text removed at `pos`.
+    Delete {
+        /// Char index.
+        pos: usize,
+        /// Byte index before the delete.
+        byte_pos: usize,
+        /// Removed text.
+        text: String,
+    },
+}
+
+impl JournaledEdit {
+    /// Splice this edit into `s` using the captured byte offset.
+    ///
+    /// Returns false when the offset is not a char boundary or the deleted
+    /// slice does not match. Does not allocate a second copy of `s`.
+    pub fn apply_to_string(&self, s: &mut String) -> bool {
+        match self {
+            Self::Insert { byte_pos, text, .. } => {
+                if *byte_pos > s.len() || !s.is_char_boundary(*byte_pos) {
+                    return false;
+                }
+                s.insert_str(*byte_pos, text);
+                true
+            }
+            Self::Delete { byte_pos, text, .. } => {
+                let end = byte_pos.saturating_add(text.len());
+                if end > s.len() || !s.is_char_boundary(*byte_pos) || !s.is_char_boundary(end) {
+                    return false;
+                }
+                if &s[*byte_pos..end] != text.as_str() {
+                    return false;
+                }
+                s.drain(*byte_pos..end);
+                true
+            }
+        }
+    }
+
+    /// Move this journal entry into an [`EditOperation`](super::history::EditOperation).
+    pub fn into_edit_operation(self) -> super::history::EditOperation {
+        match self {
+            Self::Insert { pos, text, .. } => super::history::EditOperation::Insert { pos, text },
+            Self::Delete { pos, text, .. } => super::history::EditOperation::Delete { pos, text },
+        }
+    }
+}
+
+/// Drop the break ropey keeps at the end of a line.
+fn strip_rope_line_ending(line: &str) -> &str {
+    let Some(last) = line.chars().next_back() else {
+        return line;
+    };
+    let is_break = matches!(
+        last,
+        '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    );
+    if !is_break {
+        return line;
+    }
+    let mut end = line.len() - last.len_utf8();
+    if last == '\n' && line[..end].as_bytes().last() == Some(&b'\r') {
+        end -= 1;
+    }
+    &line[..end]
 }
 
 impl Default for TextBuffer {
@@ -37,7 +139,10 @@ impl TextBuffer {
     /// ```
     #[must_use]
     pub fn new() -> Self {
-        Self { rope: Rope::new() }
+        Self {
+            rope: Rope::new(),
+            edit_journal: None,
+        }
     }
 
     /// Creates a `TextBuffer` from a string slice.
@@ -54,6 +159,7 @@ impl TextBuffer {
     pub fn from_string(content: &str) -> Self {
         Self {
             rope: Rope::from_str(content),
+            edit_journal: None,
         }
     }
 
@@ -77,6 +183,19 @@ impl TextBuffer {
     /// // Buffer now contains "Hello Beautiful World"
     /// ```
     pub fn insert(&mut self, pos: usize, text: &str) {
+        if !text.is_empty() && self.edit_journal.is_some() {
+            let byte_pos = self
+                .rope
+                .try_char_to_byte(pos)
+                .unwrap_or(self.rope.len_bytes());
+            if let Some(journal) = self.edit_journal.as_mut() {
+                journal.push(JournaledEdit::Insert {
+                    pos,
+                    byte_pos,
+                    text: text.to_string(),
+                });
+            }
+        }
         self.rope.insert(pos, text);
     }
 
@@ -101,8 +220,64 @@ impl TextBuffer {
     /// ```
     pub fn remove(&mut self, pos: usize, len: usize) {
         if len > 0 {
+            if self.edit_journal.is_some() && pos.saturating_add(len) <= self.len() {
+                let byte_pos = self.rope.try_char_to_byte(pos).unwrap_or(0);
+                let text = self.slice(pos, pos + len);
+                if let Some(journal) = self.edit_journal.as_mut() {
+                    journal.push(JournaledEdit::Delete {
+                        pos,
+                        byte_pos,
+                        text,
+                    });
+                }
+            }
             self.rope.remove(pos..pos + len);
         }
+    }
+
+    /// Record insert/remove into the edit journal. Off by default.
+    pub fn set_edit_journal_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.edit_journal.is_none() {
+                self.edit_journal = Some(Vec::new());
+            }
+        } else {
+            self.edit_journal = None;
+        }
+    }
+
+    /// Take recorded edits and leave the journal enabled (empty) when it was on.
+    pub fn take_edit_journal(&mut self) -> Vec<JournaledEdit> {
+        self.edit_journal
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Allocate one `String` of the whole rope and count it.
+    ///
+    /// Large-file create/sync must not call this. Small-file raw sync still does.
+    #[must_use]
+    pub fn materialize_full_string(&self) -> String {
+        FULL_STRING_MATERIALIZATIONS.with(|c| c.set(c.get().saturating_add(1)));
+        self.rope.to_string()
+    }
+
+    /// True when the rope holds the same bytes as `s`, without building one `String`.
+    #[must_use]
+    pub fn equals_str(&self, s: &str) -> bool {
+        if self.rope.len_bytes() != s.len() {
+            return false;
+        }
+        let mut offset = 0;
+        for chunk in self.rope.chunks() {
+            let end = offset + chunk.len();
+            if s.as_bytes().get(offset..end) != Some(chunk.as_bytes()) {
+                return false;
+            }
+            offset = end;
+        }
+        offset == s.len()
     }
 
     /// Returns a slice of text as a String.
@@ -181,6 +356,32 @@ impl TextBuffer {
         self.rope.len_lines()
     }
 
+    /// Line count matching [`str::lines`]: no extra empty row when the text ends in a break.
+    ///
+    /// ropey reports that extra row. Fold and outline scans use this so a rope
+    /// walk sees the same lines as `content.lines()` without building a `String`.
+    #[must_use]
+    pub fn logical_line_count(&self) -> usize {
+        if self.rope.len_bytes() == 0 {
+            return 0;
+        }
+        let n = self.rope.len_lines();
+        if n > 1 && self.rope.line(n - 1).len_chars() == 0 {
+            n - 1
+        } else {
+            n
+        }
+    }
+
+    /// Invoke `f` with logical line `index`, without its line break.
+    ///
+    /// `index` is in [`Self::logical_line_count`] space. The line text is only
+    /// borrowed for the call.
+    pub fn with_logical_line<R>(&self, index: usize, f: impl FnOnce(&str) -> R) -> R {
+        let raw = self.line(index);
+        f(strip_rope_line_ending(raw.as_ref()))
+    }
+
     /// Converts a line index to a character offset.
     ///
     /// # Arguments
@@ -246,6 +447,16 @@ impl TextBuffer {
     #[must_use]
     pub fn len(&self) -> usize {
         self.rope.len_chars()
+    }
+
+    /// Character at `char_idx`, or `None` when the index is past the end.
+    #[must_use]
+    pub fn char_at(&self, char_idx: usize) -> Option<char> {
+        if char_idx >= self.rope.len_chars() {
+            None
+        } else {
+            Some(self.rope.char(char_idx))
+        }
     }
 
     /// Returns `true` if the buffer contains no characters.
@@ -500,6 +711,147 @@ impl TextBuffer {
         let slice = self.rope.slice(start_char..end_char);
         (slice.to_string(), start_char)
     }
+
+    /// Rope chunks in order. Each chunk is a contiguous `&str`.
+    pub fn chunks(&self) -> impl Iterator<Item = &str> {
+        self.rope.chunks()
+    }
+
+    /// Clone the rope nodes (shared storage) and drop any edit journal.
+    ///
+    /// This is the cheap copy used when the tab and the raw editor both hold
+    /// the document. It does not allocate a `String`.
+    #[must_use]
+    pub fn share(&self) -> Self {
+        Self {
+            rope: self.rope.clone(),
+            edit_journal: None,
+        }
+    }
+
+    /// Whether the journal is currently recording inserts and deletes.
+    #[must_use]
+    pub fn edit_journal_is_enabled(&self) -> bool {
+        self.edit_journal.is_some()
+    }
+
+    /// True when both ropes hold the same bytes. Does not allocate a `String`.
+    #[must_use]
+    pub fn eq_text(&self, other: &Self) -> bool {
+        self.len_bytes() == other.len_bytes() && self.chunks().eq(other.chunks())
+    }
+
+    /// Borrow a temporary full-document `String` for `f`, then drop it.
+    ///
+    /// Not a cache. Callers that can read a line or a byte range should not use this.
+    pub fn with_text<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        let text = self.materialize_full_string();
+        f(&text)
+    }
+
+    /// UTF-8 bytes in `[start, end)`, clamped to char boundaries.
+    ///
+    /// The returned string is only the requested range.
+    #[must_use]
+    pub fn byte_range_string(&self, start: usize, end: usize) -> String {
+        let len = self.len_bytes();
+        let mut start = start.min(len);
+        let mut end = end.min(len);
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
+        while start > 0 && self.rope.try_byte_to_char(start).is_err() {
+            start -= 1;
+        }
+        if end != len {
+            while end < len && self.rope.try_byte_to_char(end).is_err() {
+                end += 1;
+            }
+        }
+        if start >= end {
+            return String::new();
+        }
+        self.rope.byte_slice(start..end).to_string()
+    }
+
+    /// First `max_bytes` of the rope, ending on a char boundary.
+    #[must_use]
+    pub fn prefix_bytes(&self, max_bytes: usize) -> String {
+        let mut out = String::new();
+        if max_bytes == 0 {
+            return out;
+        }
+        for chunk in self.rope.chunks() {
+            if out.len() >= max_bytes {
+                break;
+            }
+            let room = max_bytes - out.len();
+            if chunk.len() <= room {
+                out.push_str(chunk);
+                continue;
+            }
+            let mut take = room;
+            while take > 0 && !chunk.is_char_boundary(take) {
+                take -= 1;
+            }
+            out.push_str(&chunk[..take]);
+            break;
+        }
+        out
+    }
+
+    /// Last `max_bytes` of the rope, starting on a char boundary.
+    #[must_use]
+    pub fn suffix_bytes(&self, max_bytes: usize) -> String {
+        let len = self.len_bytes();
+        if max_bytes == 0 || len == 0 {
+            return String::new();
+        }
+        let start = len.saturating_sub(max_bytes);
+        self.byte_range_string(start, len)
+    }
+
+    /// `(line, column)` to a char index. Column is clamped to the line.
+    #[must_use]
+    pub fn line_col_to_char(&self, line: usize, col: usize) -> usize {
+        let lines = self.line_count();
+        if lines == 0 {
+            return 0;
+        }
+        let line = line.min(lines - 1);
+        let start = self.line_to_char(line);
+        let content_chars = self
+            .line(line)
+            .trim_end_matches(['\r', '\n'])
+            .chars()
+            .count();
+        start + col.min(content_chars)
+    }
+
+    /// Char index to `(line, column)`.
+    #[must_use]
+    pub fn char_to_line_col(&self, char_pos: usize) -> (usize, usize) {
+        let char_pos = char_pos.min(self.len());
+        let line = self.char_to_line(char_pos);
+        let start = self.line_to_char(line);
+        (line, char_pos.saturating_sub(start))
+    }
+
+    /// `DefaultHasher` of the bytes, matching `str::hash` of the concatenated text.
+    ///
+    /// Walks chunks. Does not allocate a document `String`.
+    #[must_use]
+    pub fn hash_like_str(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher;
+        let mut hasher = DefaultHasher::new();
+        for chunk in self.rope.chunks() {
+            hasher.write(chunk.as_bytes());
+        }
+        // `str::hash` terminates with 0xff so a prefix does not collide.
+        hasher.write_u8(0xff);
+        hasher.finish()
+    }
 }
 
 impl From<&str> for TextBuffer {
@@ -530,6 +882,33 @@ mod tests {
         assert_eq!(buffer.len(), 0);
         assert!(buffer.is_empty());
         assert_eq!(buffer.line_count(), 1); // Empty buffer has one empty line
+    }
+
+    #[test]
+    fn logical_line_count_matches_str_lines() {
+        for text in [
+            "",
+            "a",
+            "a\n",
+            "a\nb",
+            "a\nb\n",
+            "a\n\nb\n",
+            "\n",
+            "a\r\nb\r\n",
+        ] {
+            let buffer = TextBuffer::from_string(text);
+            assert_eq!(
+                buffer.logical_line_count(),
+                text.lines().count(),
+                "{text:?}"
+            );
+            let mut got = Vec::new();
+            for i in 0..buffer.logical_line_count() {
+                buffer.with_logical_line(i, |line| got.push(line.to_string()));
+            }
+            let expected: Vec<String> = text.lines().map(str::to_string).collect();
+            assert_eq!(got, expected, "{text:?}");
+        }
     }
 
     #[test]
@@ -868,5 +1247,70 @@ mod tests {
         let (text, start_char) = buffer.slice_lines_to_string(0, 10);
         assert_eq!(text, "");
         assert_eq!(start_char, 0);
+    }
+
+    #[test]
+    fn journal_records_insert_and_delete_byte_offsets() {
+        let mut buffer = TextBuffer::from_string("éY\r\n");
+        assert!(buffer.take_edit_journal().is_empty());
+        buffer.set_edit_journal_enabled(true);
+
+        buffer.insert(1, "X");
+        let edits = buffer.take_edit_journal();
+        assert_eq!(edits.len(), 1);
+        match &edits[0] {
+            JournaledEdit::Insert {
+                pos,
+                byte_pos,
+                text,
+            } => {
+                assert_eq!(*pos, 1);
+                assert_eq!(*byte_pos, "é".len());
+                assert_eq!(text, "X");
+            }
+            JournaledEdit::Delete { .. } => panic!("expected insert"),
+        }
+        let mut s = "éY\r\n".to_string();
+        assert!(edits[0].apply_to_string(&mut s));
+        assert_eq!(s, "éXY\r\n");
+        assert!(buffer.equals_str(&s));
+
+        buffer.remove(1, 1);
+        let edits = buffer.take_edit_journal();
+        assert!(matches!(
+            &edits[0],
+            JournaledEdit::Delete { text, .. } if text == "X"
+        ));
+        assert!(edits[0].apply_to_string(&mut s));
+        assert_eq!(s, "éY\r\n");
+        assert!(buffer.equals_str(&s));
+    }
+
+    #[test]
+    fn hash_like_str_matches_str_hash_across_chunks() {
+        use std::hash::{Hash, Hasher};
+        let text = "line\n".repeat(4_000);
+        let buf = TextBuffer::from_string(&text);
+        assert!(
+            buf.rope.chunks().count() > 1,
+            "fixture must cross a rope chunk boundary"
+        );
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        assert_eq!(buf.hash_like_str(), hasher.finish());
+    }
+
+    #[test]
+    fn materialize_full_string_bumps_counter() {
+        let before = full_string_materializations();
+        let buffer = TextBuffer::from_string("abc");
+        assert_eq!(buffer.materialize_full_string(), "abc");
+        assert_eq!(full_string_materializations(), before + 1);
+        assert_eq!(buffer.to_string(), "abc");
+        assert_eq!(
+            full_string_materializations(),
+            before + 1,
+            "Display must not count as the sync-path materialize"
+        );
     }
 }

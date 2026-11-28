@@ -21,7 +21,7 @@ impl FerriteApp {
         if !self.state.ui.find_state.search_term.is_empty() {
             // Clone content to avoid borrow conflict with find_state
             // This is only called when opening find panel, not on every keystroke
-            let content = self.state.active_tab().map(|t| t.content.clone());
+            let content = self.state.active_tab().map(|t| t.materialize_text());
             if let Some(content) = content {
                 let count = self.state.ui.find_state.find_matches(&content);
                 if count > 0 {
@@ -144,18 +144,19 @@ impl FerriteApp {
             if replaced.unwrap_or(false) {
                 // The editor content changed - sync back to Tab and re-search
                 // to update match positions and count
-                let new_content =
-                    get_ferrite_editor_mut(ctx, tab_id, |editor| editor.buffer().to_string())
-                        .unwrap_or_default();
-
-                // Update Tab content
-                if let Some(tab) = self.state.active_tab_mut() {
-                    tab.content = new_content.clone();
-                    tab.notify_external_content_change();
+                if let Some(buffer) =
+                    get_ferrite_editor_mut(ctx, tab_id, |editor| editor.buffer().share())
+                {
+                    if let Some(tab) = self.state.active_tab_mut() {
+                        tab.adopt_editor_buffer(&buffer);
+                        tab.notify_external_content_change();
+                    }
                 }
 
-                // Re-search to update match positions
-                self.state.ui.find_state.find_matches(&new_content);
+                if let Some(tab) = self.state.active_tab() {
+                    let text = tab.materialize_text();
+                    self.state.ui.find_state.find_matches(&text);
+                }
 
                 let time = self.get_app_time();
                 self.state
@@ -191,18 +192,19 @@ impl FerriteApp {
             if let Some(count) = replaced_count {
                 if count > 0 {
                     // The editor content changed - sync back to Tab
-                    let new_content =
-                        get_ferrite_editor_mut(ctx, tab_id, |editor| editor.buffer().to_string())
-                            .unwrap_or_default();
-
-                    // Update Tab content
-                    if let Some(tab) = self.state.active_tab_mut() {
-                        tab.content = new_content.clone();
-                        tab.notify_external_content_change();
+                    if let Some(buffer) =
+                        get_ferrite_editor_mut(ctx, tab_id, |editor| editor.buffer().share())
+                    {
+                        if let Some(tab) = self.state.active_tab_mut() {
+                            tab.adopt_editor_buffer(&buffer);
+                            tab.notify_external_content_change();
+                        }
                     }
 
-                    // Re-search (will find 0 matches since all were replaced)
-                    self.state.ui.find_state.find_matches(&new_content);
+                    if let Some(tab) = self.state.active_tab() {
+                        let text = tab.materialize_text();
+                        self.state.ui.find_state.find_matches(&text);
+                    }
 
                     let time = self.get_app_time();
                     self.state.show_toast(

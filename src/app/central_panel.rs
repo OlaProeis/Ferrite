@@ -1020,10 +1020,10 @@ impl FerriteApp {
                                 self.state.active_tab().map(|t| {
                                     // Extract outline for semantic minimap
                                     let outline = crate::editor::extract_outline_for_file(
-                                        &t.content,
+                                        &t.materialize_text(),
                                         t.path.as_deref()
                                     );
-                                    let total_lines = t.content.lines().count();
+                                    let total_lines = t.materialize_text().lines().count();
                                     (
                                         outline,
                                         t.scroll_offset,
@@ -1042,7 +1042,7 @@ impl FerriteApp {
                                     .active_tab()
                                     .map(|t| {
                                         (
-                                            t.content.clone(),
+                                            t.materialize_text(),
                                             t.scroll_offset,
                                             t.viewport_height,
                                             t.content_height,
@@ -1086,13 +1086,19 @@ impl FerriteApp {
                             // for markdown files so the raw editor shows
                             // squiggles under broken ```mermaid``` blocks.
                             if is_markdown_file {
-                                if let Some(content) = self.state
+                                let memory_large = self
+                                    .state
                                     .active_tab()
-                                    .map(|t| t.content.clone())
-                                {
-                                    tab_diagnostics.extend(
-                                        crate::markdown::compute_mermaid_diagnostics(&content),
-                                    );
+                                    .is_some_and(|t| t.is_memory_large());
+                                if !memory_large {
+                                    if let Some(content) = self.state
+                                        .active_tab()
+                                        .map(|t| t.materialize_text())
+                                    {
+                                        tab_diagnostics.extend(
+                                            crate::markdown::compute_mermaid_diagnostics(&content),
+                                        );
+                                    }
                                 }
                             }
 
@@ -1123,12 +1129,16 @@ impl FerriteApp {
                             let show_format_toolbar = is_markdown_file && !zen_mode;
                             let format_toolbar_expanded = self.state.settings.format_toolbar_visible;
                             let raw_formatting_state = if show_format_toolbar {
-                                self.state.active_tab().map(|tab| {
-                                    get_formatting_state_for(
-                                        &tab.content,
-                                        tab.cursor_position.0,
-                                        tab.cursor_position.1,
-                                    )
+                                self.state.active_tab().and_then(|tab| {
+                                    if tab.is_memory_large() {
+                                        None
+                                    } else {
+                                        Some(get_formatting_state_for(
+                                            &tab.materialize_text(),
+                                            tab.cursor_position.0,
+                                            tab.cursor_position.1,
+                                        ))
+                                    }
                                 })
                             } else {
                                 None
@@ -1438,7 +1448,7 @@ impl FerriteApp {
                                 && self.state.ui.show_find_replace
                                 && !self.state.ui.find_state.search_term.is_empty()
                             {
-                                if let Some(content) = self.state.active_tab().map(|t| t.content.clone()) {
+                                if let Some(content) = self.state.active_tab().map(|t| t.materialize_text()) {
                                     self.state.ui.find_state.find_matches(&content);
                                 }
                             }
@@ -1612,13 +1622,21 @@ impl FerriteApp {
                                         })
                                         .unwrap_or(true);
                                     if is_md {
-                                        if let Some(content) = self.state
+                                        let memory_large = self
+                                            .state
                                             .active_tab()
-                                            .map(|t| t.content.clone())
-                                        {
-                                            tab_diagnostics.extend(
-                                                crate::markdown::compute_mermaid_diagnostics(&content),
-                                            );
+                                            .is_some_and(|t| t.is_memory_large());
+                                        if !memory_large {
+                                            if let Some(content) = self.state
+                                                .active_tab()
+                                                .map(|t| t.materialize_text())
+                                            {
+                                                tab_diagnostics.extend(
+                                                    crate::markdown::compute_mermaid_diagnostics(
+                                                        &content,
+                                                    ),
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1675,10 +1693,10 @@ impl FerriteApp {
                                 {
                                     self.state.active_tab().map(|t| {
                                         let outline = crate::editor::extract_outline_for_file(
-                                            &t.content,
+                                            &t.materialize_text(),
                                             t.path.as_deref()
                                         );
-                                        let total_lines = t.content.lines().count();
+                                        let total_lines = t.materialize_text().lines().count();
                                         (
                                             outline,
                                             t.scroll_offset,
@@ -1701,7 +1719,7 @@ impl FerriteApp {
                                         .active_tab()
                                         .map(|t| {
                                             (
-                                                t.content.clone(),
+                                                t.materialize_text(),
                                                 t.scroll_offset,
                                                 t.viewport_height,
                                                 t.content_height,
@@ -1773,12 +1791,16 @@ impl FerriteApp {
                                 let show_format_toolbar_split = is_markdown_file_split && !zen_mode;
                                 let format_toolbar_expanded_split = self.state.settings.format_toolbar_visible;
                                 let split_formatting_state = if show_format_toolbar_split {
-                                    self.state.active_tab().map(|tab| {
-                                        get_formatting_state_for(
-                                            &tab.content,
-                                            tab.cursor_position.0,
-                                            tab.cursor_position.1,
-                                        )
+                                    self.state.active_tab().and_then(|tab| {
+                                        if tab.is_memory_large() {
+                                            None
+                                        } else {
+                                            Some(get_formatting_state_for(
+                                                &tab.materialize_text(),
+                                                tab.cursor_position.0,
+                                                tab.cursor_position.1,
+                                            ))
+                                        }
                                     })
                                 } else {
                                     None
@@ -2238,21 +2260,42 @@ impl FerriteApp {
                                     let rainbow_columns = self.state.settings.csv_rainbow_columns;
 
                                     if let Some(tab) = self.state.active_tab_mut() {
-                                        tab.prepare_undo_snapshot_hashed();
+                                        // Large CSV/TSV rendered view cannot edit cells.
+                                        // The grid reads the rope. It does not materialize the file.
                                         let preview_locked = tab.is_preview_locked();
-                                        let output = CsvViewer::new(
-                                            &mut tab.content,
-                                            file_type,
-                                            csv_state,
-                                        )
-                                        .font_size(font_size)
-                                        .rainbow_columns(rainbow_columns)
-                                        .preview_locked(preview_locked)
-                                        .show(&mut right_ui);
-                                        if output.content_changed {
-                                            tab.record_edit_from_snapshot();
-                                            tab.mark_content_edited();
+                                        let large = tab.text_len() >= crate::state::LARGE_FILE_THRESHOLD;
+                                        if large {
+                                            tab.drop_pending_undo_snapshot();
+                                        } else {
+                                            tab.prepare_undo_snapshot_hashed();
                                         }
+                                        let output = if large {
+                                            let mut unused = String::new();
+                                            CsvViewer::new(&mut unused, file_type, csv_state)
+                                                .document(tab.document())
+                                                .font_size(font_size)
+                                                .rainbow_columns(rainbow_columns)
+                                                .preview_locked(preview_locked)
+                                                .show(&mut right_ui)
+                                        } else {
+                                            let mut text = tab.materialize_text();
+                                            let output = CsvViewer::new(
+                                                &mut text,
+                                                file_type,
+                                                csv_state,
+                                            )
+                                            .font_size(font_size)
+                                            .rainbow_columns(rainbow_columns)
+                                            .preview_locked(preview_locked)
+                                            .show(&mut right_ui);
+                                            if output.content_changed {
+                                                tab.install_text(text);
+                                                tab.record_edit_from_snapshot();
+                                                tab.mark_content_edited();
+                                            }
+                                            output
+                                        };
+                                        let _ = output;
                                     }
                                 } else {
                                     // Rendered pane - fully editable like the main Rendered mode
@@ -2297,7 +2340,7 @@ impl FerriteApp {
                                         if find_scroll {
                                             if let Some(ref sh) = search_highlights {
                                                 if let Some(line) = search_match_source_line(
-                                                    &tab.content,
+                                                    &tab.materialize_text(),
                                                     &sh.matches,
                                                     sh.current_match,
                                                 ) {
@@ -2317,7 +2360,8 @@ impl FerriteApp {
                                             }
                                         }
 
-                                        let mut md_editor = MarkdownEditor::new(&mut tab.content)
+                                        let mut frame_text = tab.materialize_text();
+                                        let mut md_editor = MarkdownEditor::new(&mut frame_text)
                                             .mode(EditorMode::Rendered)
                                             .font_size(font_size)
                                             .font_family(rendered_font_family.clone())
@@ -2363,6 +2407,7 @@ impl FerriteApp {
                                             video_webview_frame_active = true;
                                         }
                                         let md_editor_output = md_editor.show(&mut right_ui);
+                                        let _ = tab.install_text(frame_text);
                                         if webview_parent.is_some() {
                                             pop_video_webview_render_slot();
                                         }
@@ -2637,7 +2682,7 @@ impl FerriteApp {
                                     && self.state.ui.show_find_replace
                                     && !self.state.ui.find_state.search_term.is_empty()
                                 {
-                                    if let Some(content) = self.state.active_tab().map(|t| t.content.clone()) {
+                                    if let Some(content) = self.state.active_tab().map(|t| t.materialize_text()) {
                                         self.state.ui.find_state.find_matches(&content);
                                     }
                                 }
@@ -2657,22 +2702,35 @@ impl FerriteApp {
                                 let rainbow_columns = self.state.settings.csv_rainbow_columns;
 
                                 if let Some(tab) = self.state.active_tab_mut() {
-                                    tab.prepare_undo_snapshot_hashed();
                                     let preview_locked = tab.is_preview_locked();
-                                    let output = CsvViewer::new(
-                                        &mut tab.content,
-                                        file_type,
-                                        csv_state,
-                                    )
-                                    .font_size(font_size)
-                                    .rainbow_columns(rainbow_columns)
-                                    .preview_locked(preview_locked)
-                                    .show(ui);
-
-                                    if output.content_changed {
-                                        tab.record_edit_from_snapshot();
-                                        tab.mark_content_edited();
+                                    let large = tab.text_len() >= crate::state::LARGE_FILE_THRESHOLD;
+                                    if large {
+                                        tab.drop_pending_undo_snapshot();
+                                    } else {
+                                        tab.prepare_undo_snapshot_hashed();
                                     }
+                                    let output = if large {
+                                        let mut unused = String::new();
+                                        CsvViewer::new(&mut unused, file_type, csv_state)
+                                            .document(tab.document())
+                                            .font_size(font_size)
+                                            .rainbow_columns(rainbow_columns)
+                                            .preview_locked(preview_locked)
+                                            .show(ui)
+                                    } else {
+                                        let mut text = tab.materialize_text();
+                                        let output = CsvViewer::new(&mut text, file_type, csv_state)
+                                            .font_size(font_size)
+                                            .rainbow_columns(rainbow_columns)
+                                            .preview_locked(preview_locked)
+                                            .show(ui);
+                                        if output.content_changed {
+                                            tab.install_text(text);
+                                            tab.record_edit_from_snapshot();
+                                            tab.mark_content_edited();
+                                        }
+                                        output
+                                    };
 
                                     tab.scroll_offset = output.scroll_offset;
                                 }
@@ -2703,14 +2761,16 @@ impl FerriteApp {
                                     tab.prepare_undo_snapshot_hashed();
                                     let preview_locked = tab.is_preview_locked();
 
+                                    let mut frame_text = tab.materialize_text();
                                     let output = TreeViewer::new(
-                                        &mut tab.content,
+                                        &mut frame_text,
                                         file_type,
                                         tree_state
                                     )
                                         .font_size(font_size)
                                         .preview_locked(preview_locked)
                                         .show(ui);
+                                    let _ = tab.install_text(frame_text);
 
                                     if output.changed {
                                         tab.record_external_edit_from_snapshot();
@@ -2793,7 +2853,7 @@ impl FerriteApp {
                                         pending_offset = None;
                                         if let Some(ref sh) = search_highlights {
                                             if let Some(line) = search_match_source_line(
-                                                &tab.content,
+                                                &tab.materialize_text(),
                                                 &sh.matches,
                                                 sh.current_match,
                                             ) {
@@ -2822,7 +2882,8 @@ impl FerriteApp {
                                     let source_epoch = tab.source_epoch();
                                     let preview_locked = tab.is_preview_locked();
 
-                                    let mut md_editor = MarkdownEditor::new(&mut tab.content)
+                                    let mut frame_text = tab.materialize_text();
+                                    let mut md_editor = MarkdownEditor::new(&mut frame_text)
                                         .mode(EditorMode::Rendered)
                                         .font_size(font_size)
                                         .font_family(rendered_font_family.clone())
@@ -2863,6 +2924,7 @@ impl FerriteApp {
                                         video_webview_frame_active = true;
                                     }
                                     let editor_output = md_editor.show(ui);
+                                    let _ = tab.install_text(frame_text);
                                     if webview_parent.is_some() {
                                         pop_video_webview_render_slot();
                                     }
@@ -2932,7 +2994,7 @@ impl FerriteApp {
                                                 tab.rendered_line_mappings.len()
                                             );
                                             // Fallback: estimate based on line ratio
-                                            let total_lines = tab.content.lines().count().max(1);
+                                            let total_lines = tab.materialize_text().lines().count().max(1);
                                             let line_ratio = (
                                                 (target_line as f32) / (total_lines as f32)
                                             ).clamp(0.0, 1.0);
@@ -3024,7 +3086,7 @@ impl FerriteApp {
                                     && self.state.ui.show_find_replace
                                     && !self.state.ui.find_state.search_term.is_empty()
                                 {
-                                    if let Some(content) = self.state.active_tab().map(|t| t.content.clone()) {
+                                    if let Some(content) = self.state.active_tab().map(|t| t.materialize_text()) {
                                         self.state.ui.find_state.find_matches(&content);
                                     }
                                 }
@@ -4154,11 +4216,12 @@ fn append_spellcheck_diagnostics(
     tab: &crate::state::Tab,
     tab_diagnostics: &mut Vec<crate::lsp::state::DiagnosticEntry>,
 ) {
-    if !spellcheck_tab_eligible(tab) {
+    if !spellcheck_tab_eligible(tab) || tab.is_memory_large() {
         return;
     }
     let version = tab.content_version();
-    let lines = crate::state::LineEnding::split_lines(&tab.content);
+    let text = tab.materialize_text();
+    let lines = crate::state::LineEnding::split_lines(&text);
     let total_lines = lines.len();
     let (vis_start, vis_end) = crate::editor::get_ferrite_editor_mut(ctx, tab.id, |ed| {
         ed.view().get_visible_line_range(ed.buffer().line_count())

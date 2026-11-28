@@ -1,6 +1,6 @@
 # Ferrite — Large-file memory, step 2 (PRD)
 
-> **Status:** Scheduled for v0.3.2. Not started.
+> **Status:** Implemented 2026-11-19. Step 3 measured the release commit the same day, about 10 seconds after launch: the 86 MB CSV sits at about 211 MB private (about 184 MB working set), about 90 MB above an empty window. See [`prd-v0.3.2-large-file-memory-step3.md`](prd-v0.3.2-large-file-memory-step3.md).
 > **Version target:** v0.3.2, after step 1. Do this before the FerriteEditor crate extraction freezes a two-buffer public API.
 > **Consumers:** Human review, then a cyclopsctl task queue.
 > **Depends on:** [`prd-v0.3.2-large-file-memory-step1.md`](prd-v0.3.2-large-file-memory-step1.md). Large raw undo must already record `EditOperation`s without a full-string diff.

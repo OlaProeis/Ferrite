@@ -71,6 +71,58 @@ pub struct SearchMatch {
     pub line: usize,
 }
 
+/// Pixel column remembered while Up/Down walks wrapped rows.
+///
+/// The caret's character column is a poor stand-in: a short row clamps it,
+/// and the next step would then drift. `x` stays at the original pixel.
+#[derive(Debug, Clone, Copy)]
+struct WrapCaretGoal {
+    x: f32,
+    line: usize,
+    column: usize,
+    /// Paint this column at the start of the next visual row when it is also
+    /// the end of the previous one.
+    prefer_next_row: bool,
+}
+
+/// Sorts wrapped vertical moves and drops carets that landed on the same text.
+///
+/// A caret that is absorbed keeps the surviving caret's goal x.
+fn merge_wrapped_vertical_moves(
+    mut paired: Vec<(Selection, WrapCaretGoal)>,
+) -> Vec<(Selection, WrapCaretGoal)> {
+    if paired.len() <= 1 {
+        return paired;
+    }
+    paired.sort_by(|a, b| a.0.ordered().0.cmp(&b.0.ordered().0));
+    let mut merged = Vec::with_capacity(paired.len());
+    let mut current = paired[0];
+    for item in paired.into_iter().skip(1) {
+        let (_, current_end) = current.0.ordered();
+        let (sel_start, sel_end) = item.0.ordered();
+        if sel_start <= current_end {
+            let (current_start, _) = current.0.ordered();
+            let new_end = current_end.max(sel_end);
+            let sel = if current.0.anchor <= current.0.head {
+                Selection::new(current_start, new_end)
+            } else {
+                Selection::new(new_end, current_start)
+            };
+            let goal = if item.0.head == sel.head {
+                item.1
+            } else {
+                current.1
+            };
+            current = (sel, goal);
+        } else {
+            merged.push(current);
+            current = item;
+        }
+    }
+    merged.push(current);
+    merged
+}
+
 /// Custom text editor widget integrating Phase 1 modules.
 ///
 /// `FerriteEditor` provides a high-performance text editing widget with:
@@ -118,6 +170,8 @@ pub struct FerriteEditor {
     pub(crate) max_wrap_width: Option<f32>,
     /// Preferred column for vertical cursor movement (preserved when moving up/down).
     pub(crate) preferred_column: Option<usize>,
+    /// One entry per selection. Empty after any non-vertical caret placement.
+    wrap_caret_goals: Vec<Option<WrapCaretGoal>>,
     /// Y offset of the primary caret inside its logical line, in pixels.
     ///
     /// Written during rendering (the caret's row within a wrapped line is only
@@ -296,6 +350,7 @@ impl FerriteEditor {
             wrap_enabled: false,
             max_wrap_width: None,
             preferred_column: None,
+            wrap_caret_goals: Vec::new(),
             caret_row_offset: 0.0,
             caret_row_line: 0,
             skip_caret_scroll_once: false,
@@ -370,9 +425,15 @@ impl FerriteEditor {
     /// ```
     #[must_use]
     pub fn from_string(content: &str) -> Self {
+        Self::from_buffer(TextBuffer::from_string(content))
+    }
+
+    /// Editor around an existing rope. Does not copy the bytes into a `String`.
+    #[must_use]
+    pub fn from_buffer(buffer: TextBuffer) -> Self {
         let now = std::time::Instant::now();
         Self {
-            buffer: TextBuffer::from_string(content),
+            buffer,
             view: ViewState::new(),
             line_cache: LineCache::new(),
             // Multi-cursor: start with single cursor at position 0
@@ -385,6 +446,7 @@ impl FerriteEditor {
             wrap_enabled: false,
             max_wrap_width: None,
             preferred_column: None,
+            wrap_caret_goals: Vec::new(),
             caret_row_offset: 0.0,
             caret_row_line: 0,
             skip_caret_scroll_once: false,
@@ -460,7 +522,17 @@ impl FerriteEditor {
     ///
     /// The cursor is clamped to valid bounds after content replacement.
     pub fn set_content(&mut self, content: &str) {
-        self.buffer = TextBuffer::from_string(content);
+        self.set_buffer(TextBuffer::from_string(content));
+    }
+
+    /// Replace the rope, preserving view and syntax settings.
+    ///
+    /// `buffer` should already be the document (typically `TextBuffer::share` of
+    /// the tab rope). This does not call `to_string`.
+    pub fn set_buffer(&mut self, mut buffer: TextBuffer) {
+        let journal = self.buffer.edit_journal_is_enabled();
+        buffer.set_edit_journal_enabled(journal);
+        self.buffer = buffer;
         self.line_cache.invalidate();
         self.table_guide_cache.clear();
         self.content_dirty = true;
@@ -549,6 +621,16 @@ impl FerriteEditor {
         &mut self.buffer
     }
 
+    /// Record rope insert/remove for large-file raw undo. Off for small files.
+    pub fn set_edit_journal_enabled(&mut self, enabled: bool) {
+        self.buffer.set_edit_journal_enabled(enabled);
+    }
+
+    /// Take journaled rope edits since the last take.
+    pub fn take_edit_journal(&mut self) -> Vec<super::JournaledEdit> {
+        self.buffer.take_edit_journal()
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Selection & Cursor Access (Multi-cursor aware)
     // ─────────────────────────────────────────────────────────────────────────
@@ -567,6 +649,7 @@ impl FerriteEditor {
         let clamped = self.clamp_cursor(cursor);
         self.selections = vec![Selection::collapsed(clamped)];
         self.primary_selection_index = 0;
+        self.clear_wrap_caret_goals();
     }
 
     /// Returns the primary selection.
@@ -642,6 +725,7 @@ impl FerriteEditor {
         let head = self.clamp_cursor(selection.head);
         self.selections = vec![Selection::new(anchor, head)];
         self.primary_selection_index = 0;
+        self.clear_wrap_caret_goals();
     }
 
     /// Returns whether the primary selection has a non-empty range.
@@ -841,6 +925,7 @@ impl FerriteEditor {
         if !self.has_any_selection() {
             return false;
         }
+        self.clear_wrap_caret_goals();
 
         // Collect all selections with ranges, sorted by start position (descending)
         let mut selections_to_delete: Vec<(usize, Selection)> = self
@@ -1233,6 +1318,7 @@ impl FerriteEditor {
                 // A caret move or edit in the same batch as a page key must not
                 // inherit the page's one-frame suppression, or the correction
                 // is skipped and a tall line can leave the caret hidden.
+                self.clear_wrap_caret_goals();
                 self.skip_caret_scroll_once = false;
                 let line = self.primary_selection().head.line;
                 self.mark_lines_dirty(line, line);
@@ -1242,6 +1328,9 @@ impl FerriteEditor {
             InputResult::CursorMoved => {
                 // Reset cursor blink so the caret is visible immediately after
                 // movement, and keep it inside the viewport with its margin.
+                // Wrapped Up/Down does not come through here, so clearing the
+                // goal x is what makes Left/Right start a new column.
+                self.clear_wrap_caret_goals();
                 self.skip_caret_scroll_once = false;
                 self.reset_cursor_blink();
                 self.ensure_caret_line_visible(self.primary_selection().head.line);
@@ -1251,6 +1340,7 @@ impl FerriteEditor {
                 // Only reset the blink; scrolling again would undo the page.
                 // The post-draw correction also has to stand down for one frame,
                 // otherwise its context margin nudges the page by two lines.
+                self.clear_wrap_caret_goals();
                 self.skip_caret_scroll_once = true;
                 self.reset_cursor_blink();
             }
@@ -1268,6 +1358,7 @@ impl FerriteEditor {
         if text.is_empty() {
             return;
         }
+        self.clear_wrap_caret_goals();
 
         // First delete any selections
         let replaces_selection = self.selections.iter().any(|s| s.is_range());
@@ -1367,6 +1458,7 @@ impl FerriteEditor {
 
     /// Handles Tab (indent) or Shift+Tab (outdent) for all cursors/selections.
     pub(crate) fn handle_tab_key(&mut self, shift: bool) {
+        self.clear_wrap_caret_goals();
         let has_range = self.selections.iter().any(Self::is_line_indent_range);
 
         if has_range {
@@ -1556,6 +1648,7 @@ impl FerriteEditor {
     /// Deletes the full grapheme cluster before each cursor, correctly handling
     /// multi-char clusters (emoji ZWJ, Bengali conjuncts, combining marks, etc.).
     fn backspace_at_all_cursors(&mut self) {
+        self.clear_wrap_caret_goals();
         if self.selections.iter().any(|s| s.is_range()) {
             self.delete_selection();
             return;
@@ -1646,6 +1739,7 @@ impl FerriteEditor {
     ///
     /// Deletes the full grapheme cluster at each cursor position.
     fn delete_at_all_cursors(&mut self) {
+        self.clear_wrap_caret_goals();
         if self.selections.iter().any(|s| s.is_range()) {
             self.delete_selection();
             return;
@@ -2463,6 +2557,7 @@ impl FerriteEditor {
                 // Use the pre-calculated y position from our line_y_positions array
                 let cursor_y = line_y_positions[cursor.line - start_line];
 
+                let prefer_next_row = self.wrap_goal_prefers_next_row(idx, &cursor);
                 cursor_render::render_cursor(
                     &painter,
                     &self.buffer,
@@ -2474,6 +2569,7 @@ impl FerriteEditor {
                     effective_wrap_width,
                     cursor_color,
                     self.cursor_visible,
+                    prefer_next_row,
                 );
 
                 // Track the caret's actual row (needed when scrolling for a
@@ -2489,6 +2585,7 @@ impl FerriteEditor {
                         text_start_x,
                         cursor_y,
                         effective_wrap_width,
+                        prefer_next_row,
                     );
                     caret_row = Some((cursor.line, (caret_y - cursor_y).max(0.0)));
                     cursor_rect_for_ime = Some(egui::Rect::from_min_size(
@@ -2528,6 +2625,7 @@ impl FerriteEditor {
                     text_start_x,
                     line_y_positions[cursor.line - start_line],
                     effective_wrap_width,
+                    self.wrap_goal_prefers_next_row(self.primary_selection_index, &cursor),
                 );
 
                 // Create a galley for the preedit text
@@ -3216,6 +3314,20 @@ impl FerriteEditor {
                             | egui::Key::End
                     );
 
+                    if is_navigation
+                        && effective_wrap_enabled
+                        && matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown)
+                    {
+                        self.move_cursors_vertical_wrapped(
+                            ui,
+                            &font_id,
+                            effective_wrap_width,
+                            *key == egui::Key::ArrowUp,
+                            modifiers.shift,
+                        );
+                        continue;
+                    }
+
                     if is_navigation && self.has_multiple_cursors() {
                         self.move_all_cursors(*key, modifiers);
                         self.ensure_caret_line_visible(self.primary_selection().head.line);
@@ -3506,6 +3618,162 @@ impl FerriteEditor {
         self.preferred_column = column;
     }
 
+    fn clear_wrap_caret_goals(&mut self) {
+        self.wrap_caret_goals.clear();
+    }
+
+    fn wrap_goal_prefers_next_row(&self, index: usize, cursor: &Cursor) -> bool {
+        self.wrap_caret_goals
+            .get(index)
+            .and_then(|goal| goal.as_ref())
+            .is_some_and(|goal| {
+                goal.prefer_next_row && goal.line == cursor.line && goal.column == cursor.column
+            })
+    }
+
+    /// Moves every caret one visual row, using the wrapped galley.
+    ///
+    /// The first Up or Down in a run records the caret's pixel x. Later steps
+    /// keep that x, so a short row does not become the new column.
+    fn move_cursors_vertical_wrapped(
+        &mut self,
+        ui: &Ui,
+        font_id: &FontId,
+        wrap_width: f32,
+        up: bool,
+        shift: bool,
+    ) {
+        let total_lines = self.buffer.line_count();
+        if total_lines == 0 {
+            return;
+        }
+        let wrap_width = wrap_width.max(1.0);
+        let selections = self.selections.clone();
+        let goals = self.wrap_caret_goals.clone();
+        let mut paired = Vec::with_capacity(selections.len());
+
+        for (i, sel) in selections.iter().copied().enumerate() {
+            let head = sel.head;
+            let line = head.line.min(total_lines - 1);
+            let stored = goals.get(i).and_then(|goal| {
+                goal.as_ref()
+                    .filter(|goal| goal.line == head.line && goal.column == head.column)
+                    .copied()
+            });
+            let galley = self.layout_wrapped_line(ui, line, font_id, wrap_width);
+            let prefer = stored
+                .as_ref()
+                .map(|goal| goal.prefer_next_row)
+                .unwrap_or(false);
+            let goal_x = stored.map(|goal| goal.x).unwrap_or_else(|| {
+                super::input::keyboard::caret_x_in_galley(&galley, head.column, prefer)
+            });
+            let stepped = super::input::keyboard::step_wrapped_vertical(
+                &galley,
+                head.column,
+                prefer,
+                goal_x,
+                up,
+            );
+            let (new_line, placed) = match stepped {
+                super::input::keyboard::WrappedVerticalStep::SameLine(raw) => {
+                    (line, self.place_wrapped_cursor(line, &galley, raw))
+                }
+                super::input::keyboard::WrappedVerticalStep::PreviousLine => {
+                    if line == 0 {
+                        (
+                            0,
+                            super::input::keyboard::WrappedCursor {
+                                column: 0,
+                                prefer_next_row: false,
+                            },
+                        )
+                    } else {
+                        let prev = line - 1;
+                        let prev_galley = self.layout_wrapped_line(ui, prev, font_id, wrap_width);
+                        let raw = super::input::keyboard::cursor_on_last_row(&prev_galley, goal_x);
+                        (prev, self.place_wrapped_cursor(prev, &prev_galley, raw))
+                    }
+                }
+                super::input::keyboard::WrappedVerticalStep::NextLine => {
+                    let last = total_lines - 1;
+                    if line >= last {
+                        let end = InputHandler::line_length(&self.buffer, line);
+                        (
+                            line,
+                            super::input::keyboard::WrappedCursor {
+                                column: end,
+                                prefer_next_row: false,
+                            },
+                        )
+                    } else {
+                        let next = line + 1;
+                        let next_galley = self.layout_wrapped_line(ui, next, font_id, wrap_width);
+                        let raw = super::input::keyboard::cursor_on_first_row(&next_galley, goal_x);
+                        (next, self.place_wrapped_cursor(next, &next_galley, raw))
+                    }
+                }
+            };
+            let new_cursor = Cursor::new(new_line, placed.column);
+            let new_sel = if shift {
+                sel.with_head(new_cursor)
+            } else {
+                Selection::collapsed(new_cursor)
+            };
+            paired.push((
+                new_sel,
+                WrapCaretGoal {
+                    x: goal_x,
+                    line: new_line,
+                    column: placed.column,
+                    prefer_next_row: placed.prefer_next_row,
+                },
+            ));
+        }
+
+        let paired = merge_wrapped_vertical_moves(paired);
+        if self.primary_selection_index >= paired.len() {
+            self.primary_selection_index = paired.len().saturating_sub(1);
+        }
+        self.selections = paired.iter().map(|(sel, _)| *sel).collect();
+        self.wrap_caret_goals = paired.iter().map(|(_, goal)| Some(*goal)).collect();
+        self.skip_caret_scroll_once = false;
+        self.reset_cursor_blink();
+        self.ensure_caret_line_visible(self.primary_selection().head.line);
+    }
+
+    fn layout_wrapped_line(
+        &self,
+        ui: &Ui,
+        line: usize,
+        font_id: &FontId,
+        wrap_width: f32,
+    ) -> Arc<egui::Galley> {
+        let text = self
+            .buffer
+            .get_line(line)
+            .map(|line| line.trim_end_matches(['\r', '\n']).to_string())
+            .unwrap_or_default();
+        ui.fonts_mut(|fonts| fonts.layout(text, font_id.clone(), Color32::WHITE, wrap_width))
+    }
+
+    fn place_wrapped_cursor(
+        &self,
+        line: usize,
+        galley: &egui::Galley,
+        raw: super::input::keyboard::WrappedCursor,
+    ) -> super::input::keyboard::WrappedCursor {
+        let snapped =
+            super::input::keyboard::snap_to_grapheme_boundary(&self.buffer, line, raw.column);
+        let mut placed = super::input::keyboard::with_snapped_column(galley, raw, snapped);
+        let len = InputHandler::line_length(&self.buffer, line);
+        if placed.column > len {
+            placed.column = len;
+            placed.prefer_next_row = false;
+        }
+        placed
+    }
+
     // ─────────────────────────────────────────────────────────────────────────────
     // Syntax Highlighting (Phase 2)
     // ─────────────────────────────────────────────────────────────────────────────
@@ -3749,7 +4017,11 @@ impl FerriteEditor {
                 );
                 let char_count = display_content.chars().count();
                 let cursor_col = cursor.column.min(char_count);
-                let ccursor = egui::text::CCursor::new(cursor_col);
+                let ccursor = egui::text::CCursor {
+                    index: cursor_col,
+                    prefer_next_row: self
+                        .wrap_goal_prefers_next_row(self.primary_selection_index, cursor),
+                };
                 let cursor_rect = galley.pos_from_cursor(ccursor);
                 text_start_x + cursor_rect.min.x
             } else if crate::fonts::needs_complex_script_fonts(display_content) {
@@ -5135,5 +5407,82 @@ mod tests {
 
         // Line 1 is already visible at the top; nothing should scroll.
         assert!(editor.view.current_scroll_y() < 0.5);
+    }
+
+    #[test]
+    fn wrapped_vertical_move_restores_x_after_a_short_line() {
+        let mut editor = FerriteEditor::from_string("hi supercalifragilisticexpialidocious\nz\n");
+        let end = InputHandler::line_length(&editor.buffer, 0);
+        editor.set_cursor(Cursor::new(0, end));
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        let font = egui::FontId::monospace(14.0);
+        let mut width = 0.0;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            width = ui.fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap("hi ".to_owned(), font.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x
+            }) + 1.0;
+        });
+
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            editor.move_cursors_vertical_wrapped(ui, &font, width, false, false);
+            assert_eq!(
+                editor.cursor().line,
+                1,
+                "down from the end of a wrapped line should enter the next line, got {:?}",
+                editor.cursor()
+            );
+            assert!(
+                editor.cursor().column <= 1,
+                "the short line should clamp the caret, got {:?}",
+                editor.cursor()
+            );
+            editor.move_cursors_vertical_wrapped(ui, &font, width, true, false);
+        });
+
+        assert_eq!(
+            editor.cursor(),
+            Cursor::new(0, end),
+            "up should return to the original pixel column, not the clamped one"
+        );
+    }
+
+    #[test]
+    fn wrapped_vertical_move_from_left_edge_changes_row() {
+        let mut editor = FerriteEditor::from_string("hi supercalifragilisticexpialidocious\n");
+        editor.set_cursor(Cursor::new(0, 0));
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        let font = egui::FontId::monospace(14.0);
+        let mut width = 0.0;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            width = ui.fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap("hi ".to_owned(), font.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x
+            }) + 1.0;
+        });
+
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            editor.move_cursors_vertical_wrapped(ui, &font, width, false, false);
+            assert_eq!(editor.cursor().line, 0);
+            assert!(
+                editor.cursor().column > 0,
+                "down from the left edge should enter the next visual row"
+            );
+            let first = editor.cursor().column;
+            editor.move_cursors_vertical_wrapped(ui, &font, width, true, false);
+            assert_eq!(
+                editor.cursor(),
+                Cursor::new(0, 0),
+                "up should return to column 0, not {first}"
+            );
+        });
     }
 }

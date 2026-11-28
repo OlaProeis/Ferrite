@@ -161,8 +161,7 @@ cargo build
 - Each tab gets its own FerriteEditor instance stored in egui's memory
 
 **Content synchronization:**
-- Tab.content → FerriteEditor buffer (automatic on content change)
-- FerriteEditor buffer → Tab.content (Phase 2, after keyboard input)
+- `Tab.document` and the raw editor share one rope (`TextBuffer::share`). An edit adopts the editor rope back onto the tab. Neither side builds a document `String` to sync.
 - Cursor position is preserved across sync operations
 
 **FerriteEditor storage:**
@@ -171,8 +170,8 @@ cargo build
 - Editors persist across frames (not recreated each render)
 
 **Large file handling:**
-- Files > 5MB trigger "large file mode"
-- Some features may be disabled for performance
+- Files > 5MB trigger "large file mode" (some features disabled)
+- Files ≥ 1MB (`state::LARGE_FILE_THRESHOLD`) keep the rope only (`Tab.document`). They do not keep `pending_undo_snapshot`, do not hash the whole buffer on an unchanged frame, and record undo from the rope journal. Opening one purges allocator caches once after the first frame. A large markdown file edited in Rendered may still snapshot.
 
 ## Implementation Status
 
@@ -186,7 +185,7 @@ cargo build
 - Tab/AppState content synchronization
 
 **✅ Phase 2 Complete - Full Feature Parity:**
-- **Word wrap** with dynamic line heights and visual row navigation
+- **Word wrap** with dynamic line heights; Up/Down follow galley rows and keep a pixel column ([`word-wrap.md`](word-wrap.md))
 - **Full keyboard input handling** (arrows, Home/End, Page Up/Down, Ctrl+arrows)
 - **Text selection** (click-drag, shift+arrow, double/triple-click)
 - **Clipboard support** (Ctrl+A/C/X/V)
@@ -217,7 +216,7 @@ const MAX_DISPLAYED_MATCHES: usize = 1000;  // Search match display cap
 - Viewport rendering: Only ~20-30 lines rendered (visible + 5 overscan)
 - Large file support: 100k+ lines with O(log n) access
 - Cache efficiency: 200 galleys cached, LRU eviction
-- Memory: virtual scrolling only lays out visible lines (egui TextEdit built a galley for the whole file and used 460MB+ for an 80MB file). The buffer itself is still stored more than once: `Tab.content`, a full undo snapshot, and the rope. An 82MB file opened in Raw measured about 370MB working set (2026-11-12). v0.3.2 step 1 and step 2 cut that down; see the large-file memory PRDs.
+- Memory: virtual scrolling only lays out visible lines (egui TextEdit built a galley for the whole file and used 460MB+ for an 80MB file). The open document is the rope only (`Tab.document`); the raw editor shares that rope. A file-sized `String` is allocated for save, export, or an explicit copy and then dropped. Snippet checks read the caret line. The open path purges decode buffers once (`purge_allocator_caches`) after the first frame. Release measurement 2026-11-19, Windows, mimalloc, about 10 seconds after launch, `test_md/very_large_test_data.csv` (86,169,227 bytes): empty window about 97 MB working set / 121 MB private, then **184 MB working set / 211 MB private** with the file open (outline panel on: 185 / 209). Settled cost is about one rope, ~90 MB of commit above the empty window. Not 1× the file.
 - Bracket matching: O(window) complexity, cursor ±100 lines max
 - Search highlights: Pre-computed line numbers, capped display
 

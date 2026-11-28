@@ -1887,7 +1887,7 @@ mod tests {
         {
             let tab = state.active_tab_mut().expect("tab");
             tab.path = Some(std::path::PathBuf::from("live-session.md"));
-            tab.content = content.to_string();
+            let _ = tab.install_text(content.to_string());
             tab.mark_saved();
         }
         (ctx, state)
@@ -1907,9 +1907,9 @@ mod tests {
             save_for_epoch_ctx(&ctx, editor_id, tab.source_epoch(), session);
             crate::markdown::editor::finish_rendered_content_frame(&ctx, tab, false, false);
             assert!(
-                tab.content.contains('!'),
+                tab.materialize_text().contains('!'),
                 "paragraph char must be in content, got {:?}",
-                tab.content
+                tab.materialize_text()
             );
         }
         assert!(state.has_unsaved_changes());
@@ -1935,9 +1935,9 @@ mod tests {
             save_for_epoch_ctx(&ctx, editor_id, tab.source_epoch(), session);
             crate::markdown::editor::finish_rendered_content_frame(&ctx, tab, false, false);
             assert!(
-                tab.content.contains("a!"),
+                tab.materialize_text().contains("a!"),
                 "table cell char must be in content, got {:?}",
-                tab.content
+                tab.materialize_text()
             );
         }
         assert!(state.has_unsaved_changes());
@@ -1973,10 +1973,11 @@ mod tests {
             data.code = format!("fn{}", "!".repeat(i));
             data.is_editing = true;
             ctx.data_mut(|d| d.insert_temp(key, data));
-            let before = tab.content.clone();
+            let before = tab.materialize_text();
             crate::markdown::editor::finish_rendered_content_frame(&ctx, tab, false, false);
             assert_eq!(
-                tab.content, before,
+                tab.materialize_text(),
+                before,
                 "keystroke frame {i} must not write through"
             );
             assert_eq!(
@@ -1996,16 +1997,16 @@ mod tests {
                 "commit must apply buffered code block"
             );
             assert_eq!(tab.undo_count(), 1, "whole session is one undo group");
-            assert_ne!(tab.content, original);
+            assert!(!tab.document_equals(&original));
         }
 
         {
             let tab = state.active_tab_mut().expect("tab");
             tab.undo();
-            assert_eq!(tab.content, original);
+            assert!(tab.document_equals(&original));
             assert_eq!(tab.undo_count(), 0);
             tab.undo();
-            assert_eq!(tab.content, original);
+            assert!(tab.document_equals(&original));
         }
         let _ = editor_id;
     }
@@ -2025,20 +2026,23 @@ mod tests {
             data.is_editing = true;
             let key = persist_codeblock_key(editor_id, tab.source_epoch(), 1);
             ctx.data_mut(|d| d.insert_temp(key, data));
-            let before = tab.content.clone();
+            let before = tab.materialize_text();
             crate::markdown::editor::finish_rendered_content_frame(&ctx, tab, false, false);
-            assert_eq!(tab.content, before, "code block must not write through");
+            assert!(
+                tab.document_equals(&before),
+                "code block must not write through"
+            );
             before
         };
         assert!(state.has_unsaved_changes());
         {
             let tab = state.active_tab_mut().expect("tab");
             assert!(crate::markdown::editor::commit_pending_rendered_edits_for_tab(&ctx, tab));
-            assert_ne!(tab.content, before);
+            assert!(!tab.document_equals(&before));
             assert!(
-                tab.content.contains("fn!"),
+                tab.materialize_text().contains("fn!"),
                 "commit must land the code char, got {:?}",
-                tab.content
+                tab.materialize_text()
             );
         }
     }

@@ -738,6 +738,193 @@ pub fn build_csv_row_index(content: &[u8], delimiter: u8) -> Result<CsvRowIndex,
     })
 }
 
+/// `std::io::Read` over a rope. Does not allocate a document `String`.
+struct RopeByteReader<'a> {
+    rope: &'a ropey::Rope,
+    pos: usize,
+}
+
+impl std::io::Read for RopeByteReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let len = self.rope.len_bytes();
+        if self.pos >= len || buf.is_empty() {
+            return Ok(0);
+        }
+        let mut end = (self.pos + buf.len()).min(len);
+        if self.rope.try_byte_to_char(end).is_err() {
+            while end > self.pos && self.rope.try_byte_to_char(end).is_err() {
+                end -= 1;
+            }
+            if end == self.pos {
+                let char_idx = self.rope.byte_to_char(self.pos);
+                let ch = self.rope.char(char_idx);
+                let mut tmp = [0u8; 4];
+                let encoded = ch.encode_utf8(&mut tmp);
+                if encoded.len() > buf.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "read buffer shorter than one char",
+                    ));
+                }
+                buf[..encoded.len()].copy_from_slice(encoded.as_bytes());
+                self.pos += encoded.len();
+                return Ok(encoded.len());
+            }
+        }
+        let owned = self.rope.byte_slice(self.pos..end).to_string();
+        let n = owned.len();
+        buf[..n].copy_from_slice(owned.as_bytes());
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn sample_document_lines(document: &crate::editor::TextBuffer, max_lines: usize) -> String {
+    let n = max_lines.min(document.line_count());
+    let mut sample = String::new();
+    for i in 0..n {
+        sample.push_str(&document.line(i));
+    }
+    sample
+}
+
+fn hash_document_bytes(document: &crate::editor::TextBuffer) -> u64 {
+    let len = document.len_bytes();
+    let mut hasher = DefaultHasher::new();
+    len.hash(&mut hasher);
+    if len > 8192 {
+        document.prefix_bytes(4096).hash(&mut hasher);
+        document.suffix_bytes(4096).hash(&mut hasher);
+    } else {
+        document.with_text(|text| text.hash(&mut hasher));
+    }
+    hasher.finish()
+}
+
+fn build_csv_row_index_from_document(
+    document: &crate::editor::TextBuffer,
+    delimiter: u8,
+) -> Result<CsvRowIndex, CsvParseError> {
+    let reader = RopeByteReader {
+        rope: document.rope(),
+        pos: 0,
+    };
+    build_csv_row_index_from_reader(reader, delimiter)
+}
+
+fn build_csv_row_index_from_reader(
+    reader: impl std::io::Read,
+    delimiter: u8,
+) -> Result<CsvRowIndex, CsvParseError> {
+    let mut csv_reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(reader);
+    // Reuse the byte-index builder by reading through the same record loop.
+    // `build_csv_row_index` needs `&[u8]`, so the rope path keeps its own loop.
+    let mut row_offsets: Vec<u64> = Vec::new();
+    let mut max_columns: usize = 0;
+    let mut column_widths: Vec<usize> = Vec::new();
+    let mut first_row: Vec<String> = Vec::new();
+    const WIDTH_SAMPLE_ROWS: usize = 1000;
+    let mut record = csv::ByteRecord::new();
+    let mut row_idx: usize = 0;
+    loop {
+        let byte_offset = csv_reader.position().byte();
+        match csv_reader.read_byte_record(&mut record) {
+            Ok(true) => {
+                row_offsets.push(byte_offset);
+                let col_count = record.len();
+                max_columns = max_columns.max(col_count);
+                if row_idx == 0 {
+                    first_row = record
+                        .iter()
+                        .map(|f| String::from_utf8_lossy(f).to_string())
+                        .collect();
+                }
+                if row_idx < WIDTH_SAMPLE_ROWS {
+                    while column_widths.len() < col_count {
+                        column_widths.push(0);
+                    }
+                    for (ci, field) in record.iter().enumerate() {
+                        let char_count = String::from_utf8_lossy(field).chars().count();
+                        column_widths[ci] = column_widths[ci].max(char_count);
+                    }
+                }
+                row_idx += 1;
+            }
+            Ok(false) => break,
+            Err(e) => {
+                warn!("CSV index build error at row {}: {}", row_idx, e);
+                return Err(CsvParseError {
+                    message: e.to_string(),
+                    line: Some(row_idx + 1),
+                });
+            }
+        }
+    }
+    for width in &mut column_widths {
+        *width = (*width).clamp(3, MAX_CELL_CHARS);
+    }
+    while first_row.len() < max_columns {
+        first_row.push(String::new());
+    }
+    Ok(CsvRowIndex {
+        row_offsets,
+        row_count: row_idx,
+        num_columns: max_columns,
+        column_widths,
+        first_row,
+    })
+}
+
+fn parse_csv_row_range_document(
+    document: &crate::editor::TextBuffer,
+    delimiter: u8,
+    index: &CsvRowIndex,
+    start_row: usize,
+    end_row: usize,
+) -> Vec<Vec<String>> {
+    if start_row >= index.row_count || start_row >= end_row {
+        return Vec::new();
+    }
+    let end_row = end_row.min(index.row_count);
+    let start_byte = index.row_offsets[start_row] as usize;
+    let end_byte = if end_row < index.row_count {
+        index.row_offsets[end_row] as usize
+    } else {
+        document.len_bytes()
+    };
+    if start_byte >= document.len_bytes() || start_byte >= end_byte {
+        return Vec::new();
+    }
+    let slice = document.byte_range_string(start_byte, end_byte.min(document.len_bytes()));
+    parse_csv_row_range(
+        slice.as_bytes(),
+        delimiter,
+        &local_index(index, start_row, end_row),
+        0,
+        end_row - start_row,
+    )
+}
+
+/// Offsets in `parse_csv_row_range` are relative to the slice it is given.
+fn local_index(index: &CsvRowIndex, start_row: usize, end_row: usize) -> CsvRowIndex {
+    let base = index.row_offsets[start_row];
+    let mut row_offsets = Vec::new();
+    for row in start_row..end_row {
+        row_offsets.push(index.row_offsets[row] - base);
+    }
+    CsvRowIndex {
+        row_offsets,
+        row_count: end_row - start_row,
+        num_columns: index.num_columns,
+        column_widths: index.column_widths.clone(),
+        first_row: index.first_row.clone(),
+    }
+}
+
 /// Parse a specific range of rows from CSV content using the row index.
 ///
 /// Only parses rows in `[start_row, end_row)` range by slicing the content
@@ -1454,8 +1641,7 @@ fn render_row_cells(
 /// `state.cached_visible` and reused until the viewport scrolls beyond the
 /// cached range.
 fn show_table_view_lazy(
-    content_bytes: &[u8],
-    delimiter: u8,
+    fetch_rows: impl Fn(usize, usize) -> Vec<Vec<String>>,
     index: &CsvRowIndex,
     state: &mut CsvViewerState,
     ui: &mut Ui,
@@ -1546,8 +1732,7 @@ fn show_table_view_lazy(
                 let fetch_start = file_render_start.saturating_sub(LAZY_CACHE_BUFFER);
                 let fetch_end = (file_render_end + LAZY_CACHE_BUFFER).min(index.row_count);
 
-                let rows =
-                    parse_csv_row_range(content_bytes, delimiter, index, fetch_start, fetch_end);
+                let rows = fetch_rows(fetch_start, fetch_end);
                 state.cached_visible = Some(CachedVisibleRows {
                     start_row: fetch_start,
                     end_row: fetch_end,
@@ -1631,6 +1816,8 @@ fn show_table_view_lazy(
 /// CSV viewer widget.
 pub struct CsvViewer<'a> {
     content: &'a mut String,
+    /// Large-file grid reads this rope. Cell editing stays off, so it is not mutated.
+    document: Option<&'a crate::editor::TextBuffer>,
     file_type: TabularFileType,
     state: &'a mut CsvViewerState,
     font_size: f32,
@@ -1646,12 +1833,19 @@ impl<'a> CsvViewer<'a> {
     ) -> Self {
         Self {
             content,
+            document: None,
             file_type,
             state,
             font_size: 14.0,
             rainbow_columns: false,
             preview_locked: false,
         }
+    }
+
+    /// Read the large-file grid from the resident rope instead of `content`.
+    pub fn document(mut self, document: &'a crate::editor::TextBuffer) -> Self {
+        self.document = Some(document);
+        self
     }
 
     pub fn font_size(mut self, size: f32) -> Self {
@@ -1699,7 +1893,12 @@ impl<'a> CsvViewer<'a> {
                 (detected, true)
             } else {
                 // Auto-detect from content
-                let detected_info = detect_delimiter(self.content);
+                let detected_info = if let Some(document) = self.document {
+                    let sample = sample_document_lines(document, DELIMITER_SAMPLE_LINES);
+                    detect_delimiter(&sample)
+                } else {
+                    detect_delimiter(self.content)
+                };
                 self.state.set_detected_delimiter(detected_info.delimiter);
                 (detected_info.delimiter, true)
             };
@@ -1725,7 +1924,10 @@ impl<'a> CsvViewer<'a> {
         };
 
         // Large file warning
-        let content_size = self.content.len();
+        let content_size = self
+            .document
+            .map(|document| document.len_bytes())
+            .unwrap_or_else(|| self.content.len());
         let is_large = content_size >= LARGE_FILE_THRESHOLD;
         let navigation_enabled = csv_rendered_editing_enabled(content_size);
         let cell_edit_enabled = navigation_enabled && !self.preview_locked;
@@ -1786,14 +1988,13 @@ impl<'a> CsvViewer<'a> {
         if self.state.show_raw {
             output.scroll_offset = self.show_raw_view(ui);
         } else {
-            let content_bytes = self.content.as_bytes();
-            // The full-parse path serializes `cached_data` over the document on
-            // cell commit, so it must hash every byte. The lazy path does not
-            // write rows back (editing is disabled) and keeps the sampled hash.
-            let content_hash = if is_large {
-                hash_content_bytes(content_bytes)
+            let using_document = is_large && self.document.is_some();
+            let content_hash = if using_document {
+                hash_document_bytes(self.document.expect("document"))
+            } else if is_large {
+                hash_content_bytes(self.content.as_bytes())
             } else {
-                blake3_content_hash(content_bytes)
+                blake3_content_hash(self.content.as_bytes())
             };
             let needs_rebuild = self.state.content_hash != content_hash;
 
@@ -1808,18 +2009,33 @@ impl<'a> CsvViewer<'a> {
                 // Build row offset index instead of parsing all rows.
                 // Only visible rows are parsed on demand during rendering.
                 if needs_rebuild || self.state.cached_index.is_none() {
-                    match build_csv_row_index(content_bytes, delimiter) {
+                    let built = if let Some(document) = self.document {
+                        build_csv_row_index_from_document(document, delimiter)
+                    } else {
+                        build_csv_row_index(self.content.as_bytes(), delimiter)
+                    };
+                    match built {
                         Ok(index) => {
                             // Detect headers from first few rows
                             if self.state.detected_has_header.is_none() && index.row_count > 0 {
                                 let sample_count = index.row_count.min(5);
-                                let sample = parse_csv_row_range(
-                                    content_bytes,
-                                    delimiter,
-                                    &index,
-                                    0,
-                                    sample_count,
-                                );
+                                let sample = if let Some(document) = self.document {
+                                    parse_csv_row_range_document(
+                                        document,
+                                        delimiter,
+                                        &index,
+                                        0,
+                                        sample_count,
+                                    )
+                                } else {
+                                    parse_csv_row_range(
+                                        self.content.as_bytes(),
+                                        delimiter,
+                                        &index,
+                                        0,
+                                        sample_count,
+                                    )
+                                };
                                 let detected = detect_header_row(&sample);
                                 self.state.set_detected_has_header(detected);
                             }
@@ -1842,17 +2058,46 @@ impl<'a> CsvViewer<'a> {
 
                 // Take index out temporarily to avoid borrow conflict with &mut state
                 let index = self.state.cached_index.take().unwrap();
+                let delimiter_for_fetch = delimiter;
 
-                output.scroll_offset = show_table_view_lazy(
-                    content_bytes,
-                    delimiter,
-                    &index,
-                    self.state,
-                    ui,
-                    &colors,
-                    has_headers,
-                    self.font_size,
-                );
+                output.scroll_offset = if let Some(document) = self.document {
+                    show_table_view_lazy(
+                        |start, end| {
+                            parse_csv_row_range_document(
+                                document,
+                                delimiter_for_fetch,
+                                &index,
+                                start,
+                                end,
+                            )
+                        },
+                        &index,
+                        self.state,
+                        ui,
+                        &colors,
+                        has_headers,
+                        self.font_size,
+                    )
+                } else {
+                    let content_bytes = self.content.as_bytes();
+                    show_table_view_lazy(
+                        |start, end| {
+                            parse_csv_row_range(
+                                content_bytes,
+                                delimiter_for_fetch,
+                                &index,
+                                start,
+                                end,
+                            )
+                        },
+                        &index,
+                        self.state,
+                        ui,
+                        &colors,
+                        has_headers,
+                        self.font_size,
+                    )
+                };
 
                 // Put index back
                 self.state.cached_index = Some(index);
@@ -1917,6 +2162,15 @@ impl<'a> CsvViewer<'a> {
     }
 
     fn show_raw_view(&mut self, ui: &mut Ui) -> f32 {
+        // The large grid must not keep a second copy of the file. Raw editing
+        // of that file is the raw editor, not this fallback.
+        if self
+            .document
+            .is_some_and(|document| document.len_bytes() >= LARGE_FILE_THRESHOLD)
+        {
+            ui.label(t!("csv.editing_disabled_large", size = "").to_string());
+            return 0.0;
+        }
         // Hash-guarded rebuild: only allocate when content actually changes
         let current_hash = blake3_content_hash(self.content.as_bytes());
         if self.state.raw_view_hash != current_hash {
@@ -2051,8 +2305,7 @@ impl<'a> CsvViewer<'a> {
                             move_selected_cell(&mut self.state, row_count, col_count, 1, 0);
                         } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
                             move_selected_cell(&mut self.state, row_count, col_count, 0, -1);
-                        } else if ui
-                            .input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
+                        } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
                         {
                             move_selected_cell(&mut self.state, row_count, col_count, 0, 1);
                         }

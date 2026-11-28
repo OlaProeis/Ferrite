@@ -865,8 +865,8 @@ mod tests {
         let raster = render_math(literal, true, 16.0, [0, 0, 0, 255], 1.0).unwrap();
         assert!(raster.height > 8);
 
-        let spaced = latex_to_mathml(r"\forall x \in \mathbb{R},\ \hat{x}+\bar{y}+\vec{z}", false)
-            .unwrap();
+        let spaced =
+            latex_to_mathml(r"\forall x \in \mathbb{R},\ \hat{x}+\bar{y}+\vec{z}", false).unwrap();
         assert!(spaced.contains("&#160;"), "{spaced}");
         assert!(!spaced.contains("nbsp"), "{spaced}");
         formulary::parse(&spaced).unwrap();

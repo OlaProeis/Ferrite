@@ -56,7 +56,7 @@ pub(crate) fn handle_external_file_modifications(
                     if should_reload {
                         if let Some(tab) = state.tab_mut(idx) {
                             tab.apply_external_disk_reload(bytes.clone());
-                            let max_chars = tab.content.chars().count();
+                            let max_chars = tab.document().len();
                             let current_cursor = tab.cursors.primary().head.min(max_chars);
                             tab.pending_cursor_restore = Some(current_cursor);
                             reloaded_count += 1;
@@ -1074,7 +1074,7 @@ impl FerriteApp {
 
         // First-time open: send didOpen with full content (only clone here)
         if !self.lsp_opened_docs.contains(&norm_path) {
-            let content = tab.content.clone();
+            let content = tab.materialize_text();
             let lang_id = crate::lsp::language_id_for_path(&path).to_string();
             let version = 1_i32;
             log::debug!(
@@ -1132,7 +1132,7 @@ impl FerriteApp {
         }
 
         // Content actually changed — clone and send
-        let content = tab.content.clone();
+        let content = tab.materialize_text();
         let version = self.lsp_doc_versions.get(&norm_path).copied().unwrap_or(0) + 1;
         log::debug!(
             "LSP didChange: {} v{} ({} bytes)",
@@ -1764,7 +1764,7 @@ impl FerriteApp {
             return;
         };
 
-        let old_content = tab.content.clone();
+        let old_content = tab.materialize_text();
         let old_cursor = tab.cursors.primary().head;
         let (cursor_line, cursor_col) = tab.cursor_position;
 
@@ -1772,7 +1772,7 @@ impl FerriteApp {
         let (new_content, new_cursor_pos) =
             insert_markdown_at_line_col(&old_content, cursor_line, cursor_col, &markdown_link);
 
-        tab.content = new_content;
+        tab.stage_document_text(new_content);
         tab.pending_cursor_restore = Some(new_cursor_pos);
         tab.cursors
             .set_single(crate::state::Selection::cursor(new_cursor_pos));
@@ -2974,7 +2974,10 @@ mod file_watcher_tests {
 
         let reloaded = handle_external_file_modifications(&mut state, &modified_files);
         assert_eq!(reloaded, 0, "own save must not reload the tab");
-        assert_eq!(state.tab_by_id(tab_id).unwrap().content, "edited in buffer");
+        assert_eq!(
+            state.tab_by_id(tab_id).unwrap().materialize_text(),
+            "edited in buffer"
+        );
     }
 
     #[test]
@@ -2989,6 +2992,9 @@ mod file_watcher_tests {
 
         let reloaded = handle_external_file_modifications(&mut state, &[path]);
         assert_eq!(reloaded, 1);
-        assert_eq!(state.tab_by_id(tab_id).unwrap().content, "external v2");
+        assert_eq!(
+            state.tab_by_id(tab_id).unwrap().materialize_text(),
+            "external v2"
+        );
     }
 }

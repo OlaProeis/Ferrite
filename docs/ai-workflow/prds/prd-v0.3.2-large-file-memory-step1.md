@@ -1,6 +1,6 @@
 # Ferrite — Large-file memory, step 1 (PRD)
 
-> **Status:** Scheduled for v0.3.2. Not started.
+> **Status:** Implemented. Step 2 then removed the remaining `Tab.content` string. The release commit is in [`prd-v0.3.2-large-file-memory-step3.md`](prd-v0.3.2-large-file-memory-step3.md).
 > **Version target:** v0.3.2. Ship before step 2. Step 2 assumes the undo path in this PRD.
 > **Consumers:** Human review, then a cyclopsctl task queue.
 > **Pair:** [`prd-v0.3.2-large-file-memory-step2.md`](prd-v0.3.2-large-file-memory-step2.md) (one resident rope). This PRD does not do that.
