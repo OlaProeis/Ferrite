@@ -80,7 +80,7 @@ Apple expects apps distributed outside the Mac App Store to be signed with a **D
 
 ## 🤖 AI-Assisted Development
 
-This project is 100% AI-generated code. All Rust code, documentation, and configuration was written by Claude (Anthropic) via [Cursor](https://cursor.com) with MCP tools.
+This project is 100% AI-generated. The Rust code, documentation, and configuration were written by AI models in [Cursor](https://cursor.com) — Anthropic models and others — with MCP tools.
 
 <details>
 <summary><strong>About the AI workflow</strong></summary>
@@ -92,11 +92,13 @@ This project is 100% AI-generated code. All Rust code, documentation, and config
 - **Orchestration** — Managing the AI workflow effectively
 
 ### The Workflow
-1. **Idea refinement** — Discuss concepts with multiple AIs (Claude, Perplexity, Gemini Pro)
-2. **PRD creation** — Generate requirements using [Task Master](https://github.com/task-master-ai/task-master)
-3. **Task execution** — Claude Opus handles implementation (preferring larger tasks over many subtasks)
-4. **Session handover** — Structured prompts maintain context between sessions
-5. **Human review** — Every handover is reviewed; direction adjustments made as needed
+1. **Idea refinement** — Discuss concepts with multiple AIs (Claude, Perplexity, Gemini, and others)
+2. **PRD** — Write a product requirements document for the change
+3. **Orchestration** — [Cyclopsctl](https://github.com/OlaProeis/Cyclopsctl) reads the PRD, creates the task queue, and runs every task until the queue is done
+4. **Session handover** — Cyclopsctl keeps a structured handover between agent runs so each task starts with the right context
+5. **Human review** — Direction and results are reviewed; adjustments are made as needed
+
+Earlier releases used [Task Master](https://github.com/eyaltoledano/claude-task-master) to split a PRD into tasks that were then run by hand in Cursor. Current work uses Cyclopsctl for that whole loop.
 
 📖 **Full details:** [AI Development Workflow](docs/ai-workflow/ai-development-workflow.md)
 
@@ -723,9 +725,8 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) fonts
 
 ### Development Tools
-- [Claude](https://anthropic.com) (Anthropic) - AI assistant that wrote the code
-- [Cursor](https://cursor.com) - AI-powered code editor
-- [Task Master](https://github.com/eyaltoledano/claude-task-master) - AI task management for development workflows
+- [Cursor](https://cursor.com) - AI-powered editor where the models write the code (Anthropic and others)
+- [Cyclopsctl](https://github.com/OlaProeis/Cyclopsctl) - Orchestrator that reads a PRD, creates the task queue, and runs every task until it is done
 
 ### Contributors
 - [@SeanShaffer88](https://github.com/SeanShaffer88) — File-tree **Open with system default** ([#142](https://github.com/OlaProeis/Ferrite/issues/142), [PR #205](https://github.com/OlaProeis/Ferrite/pull/205))

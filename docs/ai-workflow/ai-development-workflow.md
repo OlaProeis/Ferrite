@@ -6,7 +6,7 @@ This document describes how Ferrite is built using AI-assisted development. The 
 
 ## Overview
 
-Ferrite is 100% AI-generated code. All Rust code, documentation, and configuration was written by Claude (Anthropic) via [Cursor](https://cursor.com) with MCP tools. My role as the human developer is:
+Ferrite is 100% AI-generated code. The Rust code, documentation, and configuration were written by AI models in [Cursor](https://cursor.com) — Anthropic models and others — with MCP tools. My role as the human developer is:
 
 - **Product direction** — Deciding what to build and why
 - **Testing** — Running the app, finding bugs, verifying features work
@@ -64,45 +64,31 @@ What problem are we solving?
 
 PRDs are stored in [`docs/ai-workflow/prds/`](ai-workflow/prds/).
 
-### Phase 3: Task Generation
+### Phase 3: Orchestration
 
-PRDs are parsed by [Task Master](https://github.com/task-master-ai/task-master), an AI-powered task management tool. It:
+[Cyclopsctl](https://github.com/OlaProeis/Cyclopsctl) runs the PRD. It:
 
 1. Reads the PRD
-2. Generates structured tasks with dependencies
-3. Provides complexity analysis
-4. Breaks down complex tasks into subtasks
+2. Creates a task queue with dependencies and complexity scores
+3. Runs every task in Cursor until the queue is empty (implement, verify, update, next handover)
 
-The result is a `tasks.json` file with actionable implementation steps.
-
-Historical task files are in [`docs/ai-workflow/tasks/`](ai-workflow/tasks/).
+Earlier releases used [Task Master](https://github.com/eyaltoledano/claude-task-master) to split a PRD into tasks that were then run by hand. Those files remain in [`docs/ai-workflow/tasks/`](tasks/).
 
 ### Phase 4: Implementation
 
-With tasks defined, Claude (via Cursor) handles implementation:
+Cursor agents write the code. Cyclopsctl chooses the model for each task from its complexity score, so implementation is not limited to Anthropic models.
 
-1. **Read task** — Understand requirements from task + PRD context
+1. **Read task** — Understand requirements from the handover, task, and PRD
 2. **Explore codebase** — Find relevant files, understand patterns
 3. **Implement** — Write code following project conventions
 4. **Test** — Verify the implementation works
 5. **Document** — Update docs if needed
 
-**Task sizing depends on model capability:**
-- **Claude Opus 4.5 (max mode)** — Can handle full tasks in one session
-- **Earlier/smaller models** — Break into subtasks with handovers between each
-
-Both approaches work. Subtasks with handovers is the proven, reliable method. Full tasks in one session is faster but requires a capable model.
+Cyclopsctl keeps going until no pending tasks remain. A handover file carries context from one agent run to the next.
 
 ### Phase 5: Session Handover
 
-AI assistants don't have persistent memory between sessions. Each task gets a **fresh chat** with the handover pasted in at the start.
-
-**The cycle:**
-1. Start new chat → paste `current-handover-prompt.md` content
-2. Work on task until done
-3. Paste `update-handover-prompt.md` → AI updates handover for next task
-4. Review updated handover, close chat
-5. Repeat with fresh chat
+Agents do not keep memory between runs. Cyclopsctl starts each task as a fresh agent run and gives it `current-handover-prompt.md`. When the task is done, that same session follows `update-handover-prompt.md` (mark the task done, write docs). Cyclopsctl then writes the next handover and starts the next task. It stops when the queue is empty.
 
 **Key principle:** Handovers should be **task-focused, not project-focused**. Include only what's needed for the immediate task.
 
@@ -127,10 +113,9 @@ The AI handles code quality (patterns, style, edge cases). I handle product qual
 
 | Tool | Purpose |
 |------|---------|
-| [Cursor](https://cursor.com) | AI-powered IDE with Claude integration |
-| [Task Master](https://github.com/task-master-ai/task-master) | AI task management, PRD parsing |
+| [Cursor](https://cursor.com) | AI-powered IDE; agents here write the code (Anthropic models and others) |
+| [Cyclopsctl](https://github.com/OlaProeis/Cyclopsctl) | Orchestrator: parse a PRD, create the task queue, run every task until done |
 | [Context7](https://context7.com) | MCP tool for fetching up-to-date library documentation |
-| Claude (Anthropic) | Primary coding assistant |
 | Perplexity | Research, documentation lookup |
 | Git | Version control, history |
 | AI Context File | Architectural context for writing code that fits the project |
@@ -297,42 +282,41 @@ Different situations need different handover structures:
 
 ### The Handover Workflow
 
-Each task gets a **fresh chat session**. The handover is pasted in at the start.
+Cyclopsctl gives each task a fresh agent run. The handover is the only context that run starts with.
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│  1. START NEW CHAT                                              │
-│     - Paste current-handover-prompt.md content into chat        │
-│     - AI reads task and begins work                             │
+│  1. CYCLOPSCTL STARTS A RUN                                     │
+│     - Hands the agent current-handover-prompt.md                │
+│     - Agent reads the task and begins work                      │
 └─────────────────────────────────────────────────────────────────┘
                               │
                               ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │  2. WORK ON TASK                                                │
-│     - AI implements the task                                    │
-│     - Human reviews, tests, provides feedback                   │
-│     - Iterate until task is complete                            │
+│     - Agent implements the task                                 │
+│     - Cyclopsctl runs the project verification                  │
+│     - Failures go back to the same agent                        │
 └─────────────────────────────────────────────────────────────────┘
                               │
                               ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │  3. COMPLETE TASK                                               │
-│     - Paste update-handover-prompt.md into same chat            │
-│     - AI marks task done in Task Master                         │
-│     - AI creates feature documentation (not task-1.md!)         │
-│     - AI updates current-handover-prompt for next task          │
-│     - Human reviews handover, adjusts rules if needed           │
+│     - Same session follows update-handover-prompt.md            │
+│     - Task is marked done; feature docs are written             │
+│     - Cyclopsctl writes the next handover                       │
+│     - Review the result and adjust direction if needed          │
 └─────────────────────────────────────────────────────────────────┘
                               │
                               ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│  4. CLOSE CHAT, START FRESH                                     │
-│     - Close current chat (context is now stale)                 │
-│     - Go to step 1 with new chat                                │
+│  4. NEXT TASK                                                   │
+│     - Cyclopsctl starts the next pending task                   │
+│     - Stops when the queue is empty                             │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-**Why fresh chats?** AI context accumulates noise over a session. Starting fresh ensures the AI only has the clean, relevant context from the handover.
+**Why a fresh run per task?** Context accumulates noise over a session. A new run keeps only the handover.
 
 ### Template Details
 
@@ -350,7 +334,7 @@ Use for most tasks. Contains only:
 (Project path, tech stack - rarely changes)
 
 ## Current Task
-(Task details from Task Master)
+(Task details from the Cyclopsctl queue)
 
 ## Key Files
 (Only files relevant to THIS task)
@@ -398,7 +382,7 @@ The "Rules" section should be customized per project. Common rules to consider:
 - Complete entire task before requesting next instruction
 - Run build/check after changes to verify code compiles
 - Follow existing code patterns and conventions
-- Update task status via Task Master (in-progress → done)
+- Update task status via Cyclopsctl (in-progress → done)
 - Use Context7 MCP tool to fetch library documentation when needed
 - Document by feature (e.g., `editor-widget.md`), not by task
 - Update `docs/index.md` when adding new documentation
@@ -414,7 +398,7 @@ The "Rules" section should be customized per project. Common rules to consider:
 | Subtask chains | ✅ Include | ✅ Include |
 | Bug fixes (multiple attempts) | ✅ Include attempts | ❌ Remove |
 
-**Why?** Independent tasks don't benefit from previous task context. The AI can always fetch the next task from Task Master when needed. Including this information adds noise without value.
+**Why?** Independent tasks don't benefit from previous task context. Cyclopsctl supplies the next task when the current one is done. Including the rest of the queue adds noise without value.
 
 ### Anti-Patterns to Avoid
 
@@ -422,7 +406,7 @@ The "Rules" section should be customized per project. Common rules to consider:
 
 2. **Previous task details** — Unless the current task directly continues from it, remove it
 
-3. **Full task lists** — Use Task Master to fetch tasks, don't embed lists in handovers
+3. **Full task lists** — Let Cyclopsctl supply the next task; don't embed the whole queue in handovers
 
 4. **Archived work references** — Irrelevant to current task
 
@@ -480,7 +464,7 @@ How to use or test this feature.
 ### What I've Learned
 
 1. **PRDs matter** — Clear requirements produce better code
-2. **Match task size to model capability** — With Claude Opus 4.5 (max mode), I can do full tasks in one session. With earlier/smaller models, subtasks with handovers between them work better. The subtask approach is proven and works well — it's just slower.
+2. **Match task size to model capability** — Stronger models can finish a full task in one run. Smaller models do better with subtasks and a handover between each. Cyclopsctl scores complexity and routes the model.
 3. **Test everything** — Functional testing catches what I can't see in code
 4. **Multiple AIs help** — Different perspectives catch different issues
 5. **Handovers are essential** — Good context documents save hours
@@ -494,7 +478,7 @@ All the actual documents used to build Ferrite are public:
 | Folder | Contents |
 |--------|----------|
 | [`prds/`](prds/) | Product Requirements Documents |
-| [`tasks/`](tasks/) | Task Master JSON files |
+| [`tasks/`](tasks/) | Historical Task Master JSON files from earlier releases |
 | [`handovers/`](handovers/) | Historical handover prompts |
 | [`notes/`](notes/) | Feedback and review notes |
 
@@ -534,10 +518,10 @@ At a high level, yes. I understand the architecture, how features connect, and c
 ### Could someone replicate this?
 
 Absolutely — that's why I'm sharing these documents. The workflow is:
-1. Write clear PRDs
-2. Use Task Master to generate tasks
-3. Use Cursor + Claude for implementation
-4. Maintain handover documents
+1. Write a clear PRD
+2. Run [Cyclopsctl](https://github.com/OlaProeis/Cyclopsctl) so it creates the task queue and runs every task until the queue is done
+3. Let Cursor agents (Anthropic models and others) implement each task
+4. Keep the handover documents Cyclopsctl passes between runs
 5. Review and test everything
 
 ### What about code quality?

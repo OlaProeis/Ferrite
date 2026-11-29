@@ -47,7 +47,7 @@ Ferrite **不会**访问密码、浏览器数据，也不进行网络连接。�
 
 ## 🤖 AI 辅助开发
 
-本项目代码 100% 由 AI 生成。所有 Rust 代码、文档与配置均由 Claude (Anthropic) 通过 [Cursor](https://cursor.com) 与 MCP 工具编写。
+本项目代码 100% 由 AI 生成。所有 Rust 代码、文档与配置均由 [Cursor](https://cursor.com) 中的 AI 模型编写（包括 Anthropic 的模型以及其他模型），并配合 MCP 工具。
 
 <details>
 <summary><strong>关于 AI 工作流</strong></summary>
@@ -59,11 +59,13 @@ Ferrite **不会**访问密码、浏览器数据，也不进行网络连接。�
 - **协调** — 有效管理 AI 工作流
 
 ### 工作流
-1. **想法细化** — 与多个 AI（Claude、Perplexity、Gemini Pro）讨论概念
-2. **PRD 编写** — 使用 [Task Master](https://github.com/task-master-ai/task-master) 生成需求
-3. **任务执行** — Claude Opus 负责实现（偏好较大任务而非大量子任务）
-4. **会话交接** — 结构化提示在会话间保持上下文
-5. **人工审阅** — 每次交接经审阅，必要时调整方向
+1. **想法细化** — 与多个 AI（Claude、Perplexity、Gemini 等）讨论概念
+2. **PRD** — 为这次改动编写产品需求文档
+3. **编排** — [Cyclopsctl](https://github.com/OlaProeis/Cyclopsctl) 读取 PRD、生成任务队列，并一直运行到队列完成
+4. **会话交接** — Cyclopsctl 在各次 agent 运行之间维护结构化交接，使每个任务带着正确上下文开始
+5. **人工审阅** — 审阅方向与结果，必要时调整
+
+较早的版本用 [Task Master](https://github.com/eyaltoledano/claude-task-master) 把 PRD 拆成任务，再在 Cursor 里手动执行。现在这一整段由 Cyclopsctl 完成。
 
 📖 **详情：** [AI 开发工作流](docs/ai-workflow/ai-development-workflow.md)
 
@@ -632,9 +634,8 @@ Rust 1.70+，egui/eframe 图形界面，comrak Markdown 解析，ropey 绳索文
 - [Inter](https://rsms.me/inter/) 与 [JetBrains Mono](https://www.jetbrains.com/lp/mono/) 字体
 
 ### 开发工具
-- [Claude](https://anthropic.com) (Anthropic) — 编写代码的 AI 助手
-- [Cursor](https://cursor.com) — AI 代码编辑器
-- [Task Master](https://github.com/eyaltoledano/claude-task-master) — 开发任务管理
+- [Cursor](https://cursor.com) — 编写代码的 AI 编辑器（Anthropic 及其他模型）
+- [Cyclopsctl](https://github.com/OlaProeis/Cyclopsctl) — 读取 PRD、生成任务队列并运行至完成的编排器
 
 ### 贡献者
 - [@SeanShaffer88](https://github.com/SeanShaffer88) — 文件树右键 **用系统默认程序打开**（[#142](https://github.com/OlaProeis/Ferrite/issues/142)、[PR #205](https://github.com/OlaProeis/Ferrite/pull/205)）

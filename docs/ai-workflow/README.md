@@ -5,6 +5,8 @@ This folder contains documentation about Ferrite's AI-assisted development proce
 ## Main Documentation
 
 - [**ai-development-workflow.md**](ai-development-workflow.md) — Full workflow explanation, handover system, templates
+
+Current work is orchestrated with [Cyclopsctl](https://github.com/OlaProeis/Cyclopsctl): it reads a PRD, creates the task queue, and runs every task until the queue is done. The `/tasks/` JSON files below are from earlier releases that used Task Master.
 - [**ai-workflow-disclosure-plan.md**](ai-workflow-disclosure-plan.md) — Planning doc for this disclosure
 
 ## Folder Structure
