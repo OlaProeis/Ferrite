@@ -4528,6 +4528,7 @@ mod tests {
     fn test_language_serialization() {
         assert_eq!(serde_json::to_string(&Language::English).unwrap(), "\"en\"");
         assert_eq!(serde_json::to_string(&Language::Spanish).unwrap(), "\"es\"");
+        assert_eq!(serde_json::to_string(&Language::Italian).unwrap(), "\"it\"");
     }
 
     #[test]
@@ -4540,17 +4541,23 @@ mod tests {
             serde_json::from_str::<Language>("\"es\"").unwrap(),
             Language::Spanish
         );
+        assert_eq!(
+            serde_json::from_str::<Language>("\"it\"").unwrap(),
+            Language::Italian
+);
     }
 
     #[test]
     fn test_language_locale_code() {
         assert_eq!(Language::English.locale_code(), "en");
         assert_eq!(Language::Spanish.locale_code(), "es");
+        assert_eq!(Language::Italian.locale_code(), "it");
     }
 
     #[test]
     fn test_language_native_name() {
         assert_eq!(Language::English.native_name(), "English");
+        assert_eq!(Language::Italian.native_name(), "Italiano");
     }
 
     #[test]
@@ -4559,7 +4566,8 @@ mod tests {
         assert!(!all.is_empty());
         assert!(all.contains(&Language::English));
         assert!(all.contains(&Language::Spanish));
-        assert_eq!(all.len(), 10);
+        assert!(all.contains(&Language::Italian));
+        assert_eq!(all.len(), 11);
     }
 
     #[test]
@@ -4690,6 +4698,10 @@ mod tests {
         assert_eq!(Language::from_locale_code("de"), Some(Language::German));
         assert_eq!(Language::from_locale_code("de-DE"), Some(Language::German));
         assert_eq!(Language::from_locale_code("de_AT"), Some(Language::German));
+
+        // Italian
+        assert_eq!(Language::from_locale_code("it"), Some(Language::Italian));
+        assert_eq!(Language::from_locale_code("it-IT"), Some(Language::Italian));
 
         // Spanish
         assert_eq!(Language::from_locale_code("es"), Some(Language::Spanish));
