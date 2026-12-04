@@ -1082,6 +1082,9 @@ pub enum Language {
     /// German (Deutsch)
     #[serde(rename = "de")]
     German,
+    /// Italian (Italiano)
+    #[serde(rename = "it")]
+    Italian,
     /// Spanish (Español)
     #[serde(rename = "es")]
     Spanish,
@@ -1110,6 +1113,7 @@ impl Language {
             Language::ChineseSimplified => "zh_Hans",
             Language::Czech => "cs",
             Language::German => "de",
+            Language::Italian => "it",
             Language::Spanish => "es",
             Language::Estonian => "et",
             Language::Japanese => "ja",
@@ -1131,6 +1135,7 @@ impl Language {
             Language::ChineseSimplified => "简体中文",
             Language::Czech => "Čeština",
             Language::German => "Deutsch",
+            Language::Italian => "Italiano",
             Language::Spanish => "Español",
             Language::Estonian => "Eesti",
             Language::Japanese => "日本語",
@@ -1148,6 +1153,7 @@ impl Language {
             Language::ChineseSimplified => "Chinese (Simplified)",
             Language::Czech => "Czech",
             Language::German => "German",
+            Language::Italian => "Italian",
             Language::Spanish => "Spanish",
             Language::Estonian => "Estonian",
             Language::Japanese => "Japanese",
@@ -1178,6 +1184,7 @@ impl Language {
                 Language::ChineseSimplified => {}
                 Language::Czech => {}
                 Language::German => {}
+                Language::Italian => {}
                 Language::Spanish => {}
                 Language::Estonian => {}
                 Language::Japanese => {}
@@ -1192,6 +1199,7 @@ impl Language {
             Language::ChineseSimplified,
             Language::Czech,
             Language::German,
+            Language::Italian,
             Language::Spanish,
             Language::Estonian,
             Language::Japanese,
@@ -1235,6 +1243,7 @@ impl Language {
             "zh" => Some(Language::ChineseSimplified),
             "cs" => Some(Language::Czech),
             "de" => Some(Language::German),
+            "it" => Some(Language::Italian),
             "es" => Some(Language::Spanish),
             "et" => Some(Language::Estonian),
             "ja" => Some(Language::Japanese),
@@ -4519,6 +4528,7 @@ mod tests {
     fn test_language_serialization() {
         assert_eq!(serde_json::to_string(&Language::English).unwrap(), "\"en\"");
         assert_eq!(serde_json::to_string(&Language::Spanish).unwrap(), "\"es\"");
+        assert_eq!(serde_json::to_string(&Language::Italian).unwrap(), "\"it\"");
     }
 
     #[test]
@@ -4531,17 +4541,23 @@ mod tests {
             serde_json::from_str::<Language>("\"es\"").unwrap(),
             Language::Spanish
         );
+        assert_eq!(
+            serde_json::from_str::<Language>("\"it\"").unwrap(),
+            Language::Italian
+);
     }
 
     #[test]
     fn test_language_locale_code() {
         assert_eq!(Language::English.locale_code(), "en");
         assert_eq!(Language::Spanish.locale_code(), "es");
+        assert_eq!(Language::Italian.locale_code(), "it");
     }
 
     #[test]
     fn test_language_native_name() {
         assert_eq!(Language::English.native_name(), "English");
+        assert_eq!(Language::Italian.native_name(), "Italiano");
     }
 
     #[test]
@@ -4550,7 +4566,8 @@ mod tests {
         assert!(!all.is_empty());
         assert!(all.contains(&Language::English));
         assert!(all.contains(&Language::Spanish));
-        assert_eq!(all.len(), 10);
+        assert!(all.contains(&Language::Italian));
+        assert_eq!(all.len(), 11);
     }
 
     #[test]
@@ -4681,6 +4698,10 @@ mod tests {
         assert_eq!(Language::from_locale_code("de"), Some(Language::German));
         assert_eq!(Language::from_locale_code("de-DE"), Some(Language::German));
         assert_eq!(Language::from_locale_code("de_AT"), Some(Language::German));
+
+        // Italian
+        assert_eq!(Language::from_locale_code("it"), Some(Language::Italian));
+        assert_eq!(Language::from_locale_code("it-IT"), Some(Language::Italian));
 
         // Spanish
         assert_eq!(Language::from_locale_code("es"), Some(Language::Spanish));
