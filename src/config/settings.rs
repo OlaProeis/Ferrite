@@ -1082,6 +1082,9 @@ pub enum Language {
     /// German (Deutsch)
     #[serde(rename = "de")]
     German,
+    /// Italian (Italiano)
+    #[serde(rename = "it")]
+    Italian,
     /// Spanish (Español)
     #[serde(rename = "es")]
     Spanish,
@@ -1110,6 +1113,7 @@ impl Language {
             Language::ChineseSimplified => "zh_Hans",
             Language::Czech => "cs",
             Language::German => "de",
+            Language::Italian => "it",
             Language::Spanish => "es",
             Language::Estonian => "et",
             Language::Japanese => "ja",
@@ -1131,6 +1135,7 @@ impl Language {
             Language::ChineseSimplified => "简体中文",
             Language::Czech => "Čeština",
             Language::German => "Deutsch",
+            Language::Italian => "Italiano",
             Language::Spanish => "Español",
             Language::Estonian => "Eesti",
             Language::Japanese => "日本語",
@@ -1148,6 +1153,7 @@ impl Language {
             Language::ChineseSimplified => "Chinese (Simplified)",
             Language::Czech => "Czech",
             Language::German => "German",
+            Language::Italian => "Italian",
             Language::Spanish => "Spanish",
             Language::Estonian => "Estonian",
             Language::Japanese => "Japanese",
@@ -1178,6 +1184,7 @@ impl Language {
                 Language::ChineseSimplified => {}
                 Language::Czech => {}
                 Language::German => {}
+                Language::Italian => {}
                 Language::Spanish => {}
                 Language::Estonian => {}
                 Language::Japanese => {}
@@ -1192,6 +1199,7 @@ impl Language {
             Language::ChineseSimplified,
             Language::Czech,
             Language::German,
+            Language::Italian,
             Language::Spanish,
             Language::Estonian,
             Language::Japanese,
@@ -1235,6 +1243,7 @@ impl Language {
             "zh" => Some(Language::ChineseSimplified),
             "cs" => Some(Language::Czech),
             "de" => Some(Language::German),
+            "it" => Some(Language::Italian),
             "es" => Some(Language::Spanish),
             "et" => Some(Language::Estonian),
             "ja" => Some(Language::Japanese),
