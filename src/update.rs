@@ -65,29 +65,26 @@ impl Default for UpdateState {
 // Version Comparison
 // ============================================================================
 
-/// Parse a version string like "v0.2.6" or "0.2.6-hotfix.1" into (major, minor, patch).
-fn parse_version(version: &str) -> Option<(u32, u32, u32)> {
+/// Parse a release tag into (major, minor, patch, hotfix), defaulting the hotfix to zero.
+fn parse_version(version: &str) -> Option<(u32, u32, u32, u32)> {
     let v = version.strip_prefix('v').unwrap_or(version);
     // Take only the numeric part before any pre-release suffix
     let numeric = v.split('-').next()?;
-    let parts: Vec<&str> = numeric.split('.').collect();
-    if parts.len() >= 3 {
-        Some((
-            parts[0].parse().ok()?,
-            parts[1].parse().ok()?,
-            parts[2].parse().ok()?,
-        ))
-    } else {
-        None
+    let mut parts = numeric.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    let hotfix = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() {
+        return None;
     }
+    Some((major, minor, patch, hotfix))
 }
 
 /// Check if `latest` version is newer than `current` version.
 pub fn is_newer(latest: &str, current: &str) -> bool {
     match (parse_version(latest), parse_version(current)) {
-        (Some((l_maj, l_min, l_patch)), Some((c_maj, c_min, c_patch))) => {
-            (l_maj, l_min, l_patch) > (c_maj, c_min, c_patch)
-        }
+        (Some(latest), Some(current)) => latest > current,
         _ => false,
     }
 }
@@ -181,21 +178,26 @@ mod tests {
 
     #[test]
     fn test_parse_version_basic() {
-        assert_eq!(parse_version("0.2.6"), Some((0, 2, 6)));
-        assert_eq!(parse_version("v0.2.6"), Some((0, 2, 6)));
-        assert_eq!(parse_version("1.0.0"), Some((1, 0, 0)));
+        assert_eq!(parse_version("0.2.6"), Some((0, 2, 6, 0)));
+        assert_eq!(parse_version("v0.2.6"), Some((0, 2, 6, 0)));
+        assert_eq!(parse_version("1.0.0"), Some((1, 0, 0, 0)));
+        assert_eq!(parse_version("v0.2.6.1"), Some((0, 2, 6, 1)));
     }
 
     #[test]
     fn test_parse_version_with_prerelease() {
-        assert_eq!(parse_version("0.2.6-hotfix.1"), Some((0, 2, 6)));
-        assert_eq!(parse_version("v1.0.0-beta.2"), Some((1, 0, 0)));
+        assert_eq!(parse_version("0.2.6-hotfix.1"), Some((0, 2, 6, 0)));
+        assert_eq!(parse_version("v1.0.0-beta.2"), Some((1, 0, 0, 0)));
+        assert_eq!(parse_version("v0.2.6.1-beta.2"), Some((0, 2, 6, 1)));
     }
 
     #[test]
     fn test_parse_version_invalid() {
         assert_eq!(parse_version("invalid"), None);
         assert_eq!(parse_version("0.2"), None);
+        assert_eq!(parse_version("0.2.6."), None);
+        assert_eq!(parse_version("0.2.6.x"), None);
+        assert_eq!(parse_version("0.2.6.1.2"), None);
         assert_eq!(parse_version(""), None);
     }
 
@@ -216,6 +218,17 @@ mod tests {
 
         // Pre-release suffix stripped
         assert!(!is_newer("v0.2.6-hotfix.1", "0.2.6"));
+    }
+
+    #[test]
+    fn test_is_newer_with_hotfix_number() {
+        assert!(is_newer("v0.3.1.1", "0.3.1"));
+        assert!(is_newer("v0.2.6.1", "0.2.6"));
+        assert!(is_newer("0.3.1.10", "0.3.1.2"));
+        assert!(!is_newer("v0.3.1.0", "0.3.1"));
+        assert!(!is_newer("0.3.1", "0.3.1.1"));
+        assert!(!is_newer("v0.3.1.2", "0.3.1.10"));
+        assert!(!is_newer("v0.3.1.10", "0.3.2"));
     }
 
     #[test]
