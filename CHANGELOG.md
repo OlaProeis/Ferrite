@@ -9,6 +9,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 On `0.3.2-experimental`. Not in the v0.3.1 tag.
 
+**Dependency cuts (ships in v0.3.2):** removed `krilla-svg`, `poll-promise`, `palette`, `open`, `dirs`, `sys-locale`, `ctrlc`, `env_logger`, `clap`, and `font-kit`; set `comrak` `default-features = false`. Links, the config directory, the font list, preview, PDF, math, CLI flags, and CSV rainbow colors behave as before. Follow-ups (`syntect`/`two-face` on fancy-regex, `git2` → porcelain) stay open — [`prd-dependency-cuts.md`](docs/ai-workflow/prds/prd-dependency-cuts.md).
+
+### Task 15 — Confirm removed crates are absent from the resolved tree
+
+- Ran the PRD `cargo tree -i` gate for all ten crate names on the default host (empty trees); `cargo check` succeeds. Documented the check in [`dependency-cuts-tree-gate.md`](docs/technical/planning/dependency-cuts-tree-gate.md).
+
+### Task 14 — Record the crate-cut slice in ROADMAP, CHANGELOG, and the assessment
+
+- Checked the PRD slice boxes in `ROADMAP.md` (left syntect/fancy-regex and `git2` open), added the Unreleased summary above, a **Status** line in [`dependency-replacement-assessment.md`](docs/technical/planning/dependency-replacement-assessment.md), and [`dependency-cuts-slice-record.md`](docs/technical/planning/dependency-cuts-slice-record.md) for where slice completion lives.
+
+### Task 13 — Load a named family face and remove font-kit
+
+- System font listing and loading now use `platform::system_fonts` (Regular, then weight 400, then the first face). `font-kit` is removed. See [`system-fonts.md`](docs/technical/platform/system-fonts.md).
+
+### Task 12 — List installed font families from platform font directories
+
+- Added `src/platform/system_fonts.rs` to walk OS font folders, read family names with the name-table parser, and cache the filtered sorted list. Loading a face still went through `font-kit` until task 13. See [`system-fonts.md`](docs/technical/platform/system-fonts.md).
+
+### Task 11 — Read OpenType name IDs and weight from font file bytes
+
+- Added `src/platform/font_name.rs` to read typographic family and subfamily plus `OS/2` weight from TTF/OTF/TTC bytes, including collection face indexes. Parse failures return `FontNameError`. See [`font-name-table.md`](docs/technical/platform/font-name-table.md).
+
+### Task 10 — Wire the in-tree logger and CLI in main and drop env_logger and clap
+
+- `main` uses `cli::parse_args` / `resolve_cli_from_args` and `logging::init`; direct `clap` and `env_logger` dependencies removed from `Cargo.toml`. See [`cli-parser.md`](docs/technical/config/cli-parser.md) and [`stderr-logger.md`](docs/technical/config/stderr-logger.md).
+
+### Task 9 — Parse Ferrite CLI flags without clap
+
+- Added `src/cli.rs` with `parse_args`, `CliRequest` (run / help / version), and clap-compatible one-line `CliError` messages; table-driven `cargo test cli`. See [`cli-parser.md`](docs/technical/config/cli-parser.md).
+
+### Task 8 — Add a stderr log::Log implementation that does not read RUST_LOG
+
+- Added `src/logging.rs` with `FerriteLogger`, `init`, and test-only `record_enabled` / `write_record`; one-line stderr format without timestamps. See [`stderr-logger.md`](docs/technical/config/stderr-logger.md).
+
+### Task 7 — Replace ctrlc with a console Ctrl+C ignore handler
+
+- Startup now calls `platform::ignore_ctrl_c` in `src/platform/console_interrupt.rs` (Windows handles only `CTRL_C_EVENT`; Unix ignores `SIGINT`, not `SIGTERM`). The `ctrlc` dependency is removed. See [`console-interrupt.md`](docs/technical/platform/console-interrupt.md).
+
+### Task 6 — Replace sys-locale with GetUserDefaultLocaleName and env reader
+
+- First-run language and PDF page-size defaults now use `platform::get_locale` in `src/platform/system_locale.rs` (Windows `GetUserDefaultLocaleName`; Unix `LC_ALL` / `LC_MESSAGES` / `LANG` with codeset/modifier stripping and `_` → `-`). The `sys-locale` dependency is removed. See [`system-locale.md`](docs/technical/platform/system-locale.md).
+
+### Task 5 — Replace dirs with config_dir and home_dir helpers
+
+- Config, file-dialog, and terminal paths now use `platform::config_dir` and `platform::home_dir` in `src/platform/known_paths.rs` (`APPDATA` / `XDG_CONFIG_HOME` / home env vars, same rules as `dirs` 5). The direct `dirs` dependency is removed. See [`known-paths.md`](docs/technical/platform/known-paths.md).
+
+### Task 4 — Replace the open crate with ShellExecuteW and xdg-open
+
+- Paths and URLs now open through `platform::open_that` (`ShellExecuteW` on Windows, `xdg-open` on Linux, `/usr/bin/open` on macOS) and return without waiting on the handler. The `open` crate is removed. See [`os-open-target.md`](docs/technical/platform/os-open-target.md).
+
+### Task 3 — Replace palette with an in-tree Oklch to sRGB conversion
+
+- CSV rainbow column tints now use `oklch_to_linear_srgb` in `src/util/oklch.rs` (OKLCH → OKLab → LMS → linear sRGB, then sRGB encoding to `Color32`). The 24 existing colors stay within one channel of the palette 0.7 values, and the `palette` crate is removed. See [`csv-rainbow-oklch.md`](docs/technical/viewers/csv-rainbow-oklch.md).
+
+### Task 2 — Disable comrak default features while keeping the parser
+
+- Set **`comrak = { version = "0.22", default-features = false }`** so the parser stays but **`cli`** and **`syntect`** default features are off; **`clap`** is no longer pulled in via comrak. Preview, HTML export (`SyntaxHighlighterAdapter` + Ferrite’s syntect/two-face), and PDF parse paths are unchanged. Unit test **`comrak_minimal_features_html_export_gfm_and_syntax`** guards GFM table, task list, footnote, and highlighted fences.
+
+### Task 1 — Remove unused krilla-svg and poll-promise dependencies
+
+- Dropped **`krilla-svg`** and **`poll-promise`** from `Cargo.toml` and refreshed the lockfile so default builds no longer resolve `resvg`/`usvg` for unused SVG PDF plumbing. PDF export still uses **`krilla`**; math preview still uses **`tiny-skia`**. Optional **`async-workers`** now enables only **`tokio`** (feature remains off by default).
+
 ### Added
 
 - **Math preview** ([#191](https://github.com/OlaProeis/Ferrite/issues/191)) — Rendered and Split draw `$...$` inline and `$$...$$` as a centered display formula. The file stays LaTeX. Raw view and the Split raw pane show the dollars. Settings → Editor → **Render math** (on by default) paints the delimited source instead. A formula the renderer rejects stays visible as that source. HTML and PDF export still keep the dollars as text.
@@ -24,10 +86,11 @@ On `0.3.2-experimental`. Not in the v0.3.1 tag.
 
 - **Large-file memory** — A file at or above 1 MB lives in one rope (`Tab.document`). The raw editor shares that rope. Save, export, and an explicit copy still build a `String` and drop it. Large CSV, TSV, image, and PDF files skip the full-file fold and outline scans. Opening a large file asks mimalloc to return the decode buffers once, after the first frame. Snippet expansion reads the caret line instead of copying the file every frame (that copy was what kept commit near 400 MB after the purge). Release, Windows, `test_md/very_large_test_data.csv` (86 MB), about 10 seconds after launch: about 184 MB working set and 211 MB private with the file open, about 90 MB above an empty window (outline panel on: about 185 MB / 209 MB). Not 1× the file. See [`architecture.md`](docs/technical/editor/architecture.md).
 - **YAML parser (`serde_yaml` 0.9 → `serde_norway` 0.9.42)** — Replaced the abandoned `serde_yaml` crate. Frontmatter key order, the YAML tree viewer, Mermaid diagram titles, and locale files parse the same way. `rust-i18n` still brings its own `serde_yml`; that dependency is unchanged.
+- **Fewer third-party crates** — Same behavior as the summary at the top of this section. PDF export still uses `krilla` (`krilla-svg` returns with PDF Phase 4). Math preview still uses `tiny-skia`. Highlighting still uses Ferrite’s syntect/two-face. `log` stays.
 
 ### Documentation
 
-- **Third-party crate assessment** — A Windows build compiles about 541 crates. The write-up records what Ferrite actually calls, how many crate names leave the tree if that one dependency goes, and which slices are small enough to own. Nothing in `Cargo.toml` changed with this note. The implementation PRD for the first cut (delete `krilla-svg` and `poll-promise`, turn off comrak's default features, replace `palette`, `open`, `dirs`, `sys-locale`, `ctrlc`, `env_logger`, `clap`, and `font-kit`) is [`prd-dependency-cuts.md`](docs/ai-workflow/prds/prd-dependency-cuts.md). Full table: [`dependency-replacement-assessment.md`](docs/technical/planning/dependency-replacement-assessment.md). Related: [`ferro-packs.md`](../FrameWork/docs/ferro-packs.md) (editor and Mermaid extractions, and why egui stays), [`pdf-export-pipeline.md`](docs/technical/planning/pdf-export-pipeline.md), [`pdf-export.md`](docs/technical/viewers/pdf-export.md) (Phase 4 is why `krilla-svg` was added), [`serde-yaml-replacement.md`](docs/ai-workflow/prompts/serde-yaml-replacement.md), [`notify-8-upgrade.md`](docs/ai-workflow/prompts/notify-8-upgrade.md).
+- **Third-party crate assessment** — A Windows build compiled about 541 crates before this cut. The write-up records what Ferrite calls, how many crate names leave the tree if that one dependency goes, and which slices are small enough to own. The first slice in that write-up is the dependency-cuts summary above; `Cargo.toml` no longer names those crates. Follow-ups in the assessment (syntect/two-face on fancy-regex, `git2` → porcelain, and the lower-priority owned crates) are not in this release. Full table: [`dependency-replacement-assessment.md`](docs/technical/planning/dependency-replacement-assessment.md). Related: [`prd-dependency-cuts.md`](docs/ai-workflow/prds/prd-dependency-cuts.md), [`ferro-packs.md`](../FrameWork/docs/ferro-packs.md) (editor and Mermaid extractions, and why egui stays), [`pdf-export-pipeline.md`](docs/technical/planning/pdf-export-pipeline.md), [`pdf-export.md`](docs/technical/viewers/pdf-export.md) (Phase 4 is why `krilla-svg` was added; it is out of the tree until that phase), [`serde-yaml-replacement.md`](docs/ai-workflow/prompts/serde-yaml-replacement.md), [`notify-8-upgrade.md`](docs/ai-workflow/prompts/notify-8-upgrade.md).
 
 ## [0.3.1] - 2026-11-11
 

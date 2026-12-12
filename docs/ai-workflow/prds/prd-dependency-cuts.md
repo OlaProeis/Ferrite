@@ -1,7 +1,7 @@
 # Ferrite — Drop unused crates and replace the small platform helpers (PRD)
 
-> **Status:** Draft. No `Cargo.toml` change yet.
-> **Version target:** Its own branch. Not part of the current v0.3.2 wave (LSP, editor extraction, Mermaid extraction).
+> **Status:** Implemented 2026-11-28. Ships in v0.3.2.
+> **Version target:** v0.3.2 (`0.3.2-experimental`). Separate from LSP, the editor extraction, and the Mermaid extraction.
 > **Assessment:** [`dependency-replacement-assessment.md`](../../technical/planning/dependency-replacement-assessment.md).
 > **Roadmap:** `ROADMAP.md` § Fewer third-party crates.
 > **Consumers:** Human review, then a cyclopsctl task queue. The task split is §8. Do not implement the whole PRD as one unreviewed commit.

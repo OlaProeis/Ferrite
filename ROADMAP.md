@@ -137,13 +137,24 @@ v0.3.1 shipped on November 11, 2026 — see [Recently Completed — v0.3.1](#rec
 
 ### v0.3.2 - LSP, Large-file Memory, FerriteEditor Crate, Mermaid Crate, GitHub HTML Phase 3 & Format Coverage
 
-**Theme:** Ship LSP for real (deferred from v0.3.1), keep large-file RAM at one rope (landed), extract the text editor and Mermaid renderer as reusable crates, fill in the GitHub HTML rendering tail, and broaden the file-type viewer set.
+**Theme:** Ship LSP for real (deferred from v0.3.1), keep large-file RAM at one rope (landed), keep cutting third-party crates (first slice landed), extract the text editor and Mermaid renderer as reusable crates, fill in the GitHub HTML rendering tail, and broaden the file-type viewer set.
 
-**Implementation plan:** [`docs/v0.3.2-plan.md`](docs/v0.3.2-plan.md). Math preview and the `serde_norway` swap landed 2026-11-18. Large-file memory steps 1–3 landed 2026-11-19. `notify` 8.2.2 is on branch `notify-8` and is not in this tree yet. Wave 1 left is the [#214](https://github.com/OlaProeis/Ferrite/issues/214) multi-window panic, then the leftover 0.3.1 cosmetic bundle. Later waves stay sequenced there so the editor crate, Mermaid extraction, LSP, and HTML phase 3 do not start early.
+**Implementation plan:** [`docs/v0.3.2-plan.md`](docs/v0.3.2-plan.md). Math preview and the `serde_norway` swap landed 2026-11-18. Large-file memory steps 1–3 landed 2026-11-19. The first dependency-cut slice landed 2026-11-28 and ships in this release. `notify` 8.2.2 is on branch `notify-8` and is not in this tree yet. Wave 1 left is the [#214](https://github.com/OlaProeis/Ferrite/issues/214) multi-window panic, then the leftover 0.3.1 cosmetic bundle. Later waves stay sequenced there so the editor crate, Mermaid extraction, LSP, and HTML phase 3 do not start early.
+
+#### Local media (wave 2)
+
+- [ ] **Images, video, and audio in one note, with two-way file links** — Drop copies the file into `assets/` and the rendered view shows it. Still images gain `bmp`, `tiff`, `ico`, `tga`, and `qoi`, and animated GIF/WebP play. Video and audio insert `{{video}}` / `{{audio}}`; `mp4`, `webm`, `mp3`, `wav`, `ogg`, and `m4a` play in the existing WebView, and other extensions get an Open card. The backlinks panel lists which notes point at each file. The link is written once, in the note. Spec: [`prd-v0.3.2-local-media.md`](docs/ai-workflow/prds/prd-v0.3.2-local-media.md).
+
+#### Before the v0.3.2 tag
+
+- [ ] **Land the Weblate translations, then reset Weblate** — Do this when cutting the release, not before. Both Hosted Weblate components are locked (2026-11-29). Weblate is still on the June English file (`f69219b`, 26 unpushed translation commits) and has not seen the new strings. The rescue is local branch `i18n/weblate-rescue` (worktree `G:\DEV\markDownNotepad-weblate-rescue`): those translations merged by key, empty strings omitted, Italian added from the 132 strings that already existed. Rebase that branch onto the release commit so the 0.3.2 English keys are in the template, review, and merge to `master`. Then on Weblate press **Reset** so it matches `master`, and unlock. Do not press **Push** or **Update** — that merges the old 26 commits back onto the rewritten files. French and Tamil had no translated strings and were left off the branch.
 
 #### Bug fixes
 
 - [ ] **Panic: `working window must exist`** ([#214](https://github.com/OlaProeis/Ferrite/issues/214)) — The root frame records tab activation before `working_window_id` is pinned to a window that is still in the list. After New Window, a focus change, or a closed secondary window, that id can point at a window already removed, and `context_window()` aborts the process (`track_tab_activation` → `active_tab()`). Reported on Xubuntu with v0.3.1 by [@animaone](https://github.com/animaone). v0.3.2 retargets a missing working window (focused window, otherwise the primary) and samples tab activation after that.
+- [ ] **GPU memory grows without bound on Linux/NVIDIA** ([#218](https://github.com/OlaProeis/Ferrite/issues/218), [emilk/egui#9286](https://github.com/emilk/egui/issues/9286)) — NVIDIA's OpenGL threaded optimizations retain VRAM and RAM across `egui_glow`'s normal per-frame `glBufferData`/`glDrawElements`/`glXSwapBuffers` loop (reproduced in stock `egui_demo_app` 0.34.2 on `glow,x11` up to 7.4 GiB; `apitrace leaks` is clean; `wgpu` stays flat). Reported on `0.3.2-experimental` by [@FrankFischer](https://github.com/FrankFischer). `__GL_THREADED_OPTIMIZATIONS=0` stops both VRAM and RAM growth completely. Plan: set `__GL_THREADED_OPTIMIZATIONS=0` on Linux early in `main()` when unset by the user, and confirm with [@FrankFischer](https://github.com/FrankFischer) on Wayland and with the in-process env var (falling back to `wgpu` on Linux if the driver reads it before `main()`).
+- [ ] **Hang when toggling "Use system title bar" on Linux** ([#218](https://github.com/OlaProeis/Ferrite/issues/218)) — Switching `use_system_title_bar` on in Ubuntu triggered "Ferrite is not responding" and blocked relaunch for a while (likely live decoration toggling or stale single-instance lock after force-kill). Spotted by [@FrankFischer](https://github.com/FrankFischer) during #218 testing.
+- [ ] **Stop repainting when nothing changed** — An untouched window still repaints about twice a second (`get_idle_repaint_interval`), and the caret blink does the same while the editor has focus. Auto-save, crash-recovery snapshots, git refresh, and background polls run from those frames, so each needs its own timed wake before the idle repaint can go.
 
 #### Landed on `0.3.2-experimental`
 
@@ -154,6 +165,7 @@ v0.3.1 shipped on November 11, 2026 — see [Recently Completed — v0.3.1](#rec
 - [ ] **`notify` 6.1.1 → 8.2.2** — Done on branch `notify-8`, not merged here. `RecommendedWatcher` with default features; poll interval only for the poll backend. Notify 9 is not included. See [`file-watcher-own-save.md`](docs/technical/files/file-watcher-own-save.md).
 - [x] **YAML parser (`serde_norway` 0.9.42)** — Replaced abandoned `serde_yaml` 0.9 on branch `serde-norway`. Frontmatter properties keep file key order. Mermaid `title:` frontmatter and the YAML tree viewer use the same crate.
 - [x] **Large-file memory (steps 1–3)** — One resident rope, no per-frame full-file copy, one allocator purge on open. Measured 2026-11-19: the 86 MB CSV sits at about 184 MB working set / 211 MB private about 10 seconds after launch (about 90 MB above an empty window). Not 1× the file. Detail under [Large-file memory](#large-file-memory).
+- [x] **Fewer third-party crates (first slice)** — Removed `krilla-svg`, `poll-promise`, `palette`, `open`, `dirs`, `sys-locale`, `ctrlc`, `env_logger`, `clap`, and `font-kit`. `comrak` 0.22 keeps the parser with default features off. Preview, PDF, math, links, config paths, CLI flags, and the font picker behave as before. syntect/Oniguruma and `git2` stay. Detail under [Fewer third-party crates](#fewer-third-party-crates).
 
 #### Dependency maintenance
 
@@ -165,14 +177,14 @@ One crate per branch, before the v0.3.2 tag. `serde_yaml` → `serde_norway` 0.9
 
 #### Fewer third-party crates
 
-Not part of the current 0.3.2 wave. A Windows build compiles about 541 crates. **PRD:** [`prd-dependency-cuts.md`](docs/ai-workflow/prds/prd-dependency-cuts.md). That PRD is the deletions plus `palette`, `font-kit`, `open`, `clap`, `env_logger`, `sys-locale`, `ctrlc`, and `dirs`. Assessment: [`dependency-replacement-assessment.md`](docs/technical/planning/dependency-replacement-assessment.md). The shared crate repo is [`ferro-packs.md`](../FrameWork/docs/ferro-packs.md): `ferrowinbase` / `ferrowinui` stay Windows tray kits, and Ferrite does not move off egui until that UI has stopped moving.
+Shrinking the dependency tree stays a goal past this release. The first slice ships in **v0.3.2** (landed 2026-11-28 on `0.3.2-experimental`). A Windows build compiled about 541 crates before the cut. **PRD:** [`prd-dependency-cuts.md`](docs/ai-workflow/prds/prd-dependency-cuts.md). That PRD is done: the deletions plus `palette`, `font-kit`, `open`, `clap`, `env_logger`, `sys-locale`, `ctrlc`, and `dirs`. The open boxes below are the next cuts. Assessment: [`dependency-replacement-assessment.md`](docs/technical/planning/dependency-replacement-assessment.md). The shared crate repo is [`ferro-packs.md`](../FrameWork/docs/ferro-packs.md): `ferrowinbase` / `ferrowinui` stay Windows tray kits, and Ferrite does not move off egui until that UI has stopped moving.
 
-- [ ] **`krilla-svg` off the default build** — Nothing in `src/` calls it, and it still compiles `resvg` and `usvg`. PDF Phase 4 puts it back for vector Mermaid. See [`pdf-export.md`](docs/technical/viewers/pdf-export.md) and [`pdf-export-pipeline.md`](docs/technical/planning/pdf-export-pipeline.md).
-- [ ] **Delete `poll-promise`** — Optional, unused. `tokio` stays behind `async-workers`, which is off.
-- [ ] **`comrak` `default-features = false`** — Required so `clap` leaves the tree. Drops the CLI and comrak's private syntect edge. The parser and `SyntaxHighlighterAdapter` stay. Separate from the 1.0 bump.
+- [x] **`krilla-svg` off the default build** — Nothing in `src/` calls it, and it still compiles `resvg` and `usvg`. PDF Phase 4 puts it back for vector Mermaid. See [`pdf-export.md`](docs/technical/viewers/pdf-export.md) and [`pdf-export-pipeline.md`](docs/technical/planning/pdf-export-pipeline.md).
+- [x] **Delete `poll-promise`** — Optional, unused. `tokio` stays behind `async-workers`, which is off.
+- [x] **`comrak` `default-features = false`** — Required so `clap` leaves the tree. Drops the CLI and comrak's private syntect edge. The parser and `SyntaxHighlighterAdapter` stay. Separate from the 1.0 bump.
 - [ ] **syntect and two-face on fancy-regex** — Not in the PRD. After comrak stops forcing `regex-onig`, drop Oniguruma. Compare PowerShell and TypeScript highlighting before calling it done.
-- [ ] **Replace `palette`, `open`, `dirs`, `sys-locale`, `ctrlc`, `env_logger`, and `clap`** — In-tree helpers. `log` stays. Spec: [`prd-dependency-cuts.md`](docs/ai-workflow/prds/prd-dependency-cuts.md) §5.3–§5.9.
-- [ ] **Replace `font-kit`** — Family list plus family name → font bytes. Last task in the PRD. Spec: §5.10.
+- [x] **Replace `palette`, `open`, `dirs`, `sys-locale`, `ctrlc`, `env_logger`, and `clap`** — In-tree helpers. `log` stays. Spec: [`prd-dependency-cuts.md`](docs/ai-workflow/prds/prd-dependency-cuts.md) §5.3–§5.9.
+- [x] **Replace `font-kit`** — Family list plus family name → font bytes. Last task in the PRD. Spec: §5.10.
 - [ ] **`git2` → `git` porcelain** — Not in the PRD. Only if removing `libgit2-sys` is worth the status edge cases. `src/vcs/git.rs` is the whole slice.
 
 Extracting the editor and Mermaid crates does not shrink this tree. Those crates still sit on egui, and the editor still sits on ropey and harfrust. See the sections below.
@@ -361,7 +373,7 @@ Until then: build from source ([`docs/building.md`](docs/building.md)) or Nix fl
 See **[0.3.0]** in [CHANGELOG.md](CHANGELOG.md) for the full user-facing list. Highlights:
 - **eframe / egui 0.34.2** platform bump (Tasks 57–58, **89**; 0.31 → 0.34; **MSRV Rust 1.92**; skrifa text backend, Popup/Tooltip APIs, HarfRust validation; Windows 0.34 delta regression complete). See [`eframe-egui-034-upgrade.md`](docs/technical/platform/eframe-egui-034-upgrade.md).
 - **Zero `cargo build` warnings** (Tasks 90–93: ~268 → 0).
-- **PDF export** (krilla + krilla-svg) and **print preview** (temp PDF → viewer tab).
+- **PDF export** (krilla; `krilla-svg` shipped here and leaves in v0.3.2) and **print preview** (temp PDF → viewer tab).
 - **Themed HTML export** with options dialog and Mermaid as SVG.
 - **Executable fenced code blocks** — Run, shell/Python, ANSI output, timeout + Stop, first-run consent, Settings (opt-in).
 - **Quick note workflow** (on by default; quit without save dialog, tab close still prompts when modified) and **Spanish** UI language.

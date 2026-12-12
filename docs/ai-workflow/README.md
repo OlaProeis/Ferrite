@@ -53,6 +53,7 @@ PRDs define features and acceptance criteria for each version.
 | `prd-v0.2.7.md` | v0.2.7 | Pre–v0.2.8 cycle (tasks 11–45); archived from `.taskmaster` Mar 2026 |
 | `prd-v0.3.0.md` | v0.3.0 | Platform refresh, PDF/HTML export, code run, Mermaid wave 1 (egui 0.34); archived from `.taskmaster` May 2026 |
 | `prd-v0.3.1.md` | v0.3.1 | LSP, video embeds, HTML Ph 1–2, Mermaid wave 2, multi-window, CSV/table UX (active PRD) |
+| `prd-v0.3.2-local-media.md` | v0.3.2 | Local images, video, and audio in a note, plus two-way links to those files |
 | `prd-v0.3.0-mermaid-crate.md` | v0.3.0 | Mermaid crate extraction (deferred scope doc) |
 
 ---

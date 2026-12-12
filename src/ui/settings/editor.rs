@@ -984,7 +984,7 @@ pub(super) fn render_spellcheck(
                 if !user_path.exists() {
                     let _ = std::fs::write(&user_path, "");
                 }
-                let _ = open::that(&user_path);
+                let _ = crate::platform::open_that(&user_path);
             }
         });
     });

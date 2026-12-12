@@ -111,7 +111,7 @@ For files under **1 MB** (`LARGE_FILE_THRESHOLD` in `csv_viewer.rs`):
 ## Dependencies Used
 
 - `csv = "1.3"` - CSV parsing with RFC 4180 compliance
-- `palette = "0.7"` - Oklch color space for rainbow column colors
+- Rainbow column tints use in-tree OKLCH (`oklch_to_linear_srgb`); see [`csv-rainbow-oklch.md`](csv-rainbow-oklch.md). The `palette` crate is not a dependency.
 
 ## Usage
 

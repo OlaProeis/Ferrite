@@ -98,7 +98,8 @@ These are explicitly **deferred** to follow-up work, all called out in the
 design doc roadmap:
 
 - **Mermaid diagrams** are rendered as plain code blocks. The SVG-emit path
-  (krilla-svg) is roadmap Phase 4.
+  (krilla-svg) is roadmap Phase 4. **`krilla-svg` is not in `Cargo.toml`
+  today** — add it back when Phase 4 starts; export still uses `krilla` only.
 - **Syntect-colored code blocks** are monochrome.
 - **Raster image embedding** is a follow-up; only placeholders today.
 - **Bidi reordering / shaping** for RTL scripts is not applied — Latin /

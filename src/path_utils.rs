@@ -192,7 +192,7 @@ pub fn explorer_target(path: &Path) -> PathBuf {
 
 /// Open a path in the system file manager.
 pub fn open_in_file_manager(path: &Path) -> std::io::Result<()> {
-    open::that(explorer_target(path))
+    crate::platform::open_that(explorer_target(path))
 }
 
 /// Resolve an openable markdown link target.

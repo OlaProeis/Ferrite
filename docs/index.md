@@ -12,8 +12,16 @@
 - `technical/config/tolerant-settings-load.md` — Per-field tolerant `config.json` load (ISS-9): `from_json_tolerant`, `TolerantSettingsLoad.dropped_field_count`, wired in `load_config_internal` after the file parses as JSON.
 - `technical/config/config-load-toasts.md` — One-shot startup toasts for corrupt config rename and invalid-field recovery; `notification.config_*` locale keys; `show_pending_config_load_toasts` in `FerriteApp`.
 - `technical/config/temp-data-dir-test-helper.md` — `with_temp_data_dir` isolates config/session tests; audit fails if a test calls `get_config_dir()` outside that helper.
+- `technical/config/cli-parser.md` — `src/cli.rs` + `main::resolve_cli_from_args`: paths, `--log-level`, `--new-instance`, help/version exit 0, parse errors exit 2; no `clap`.
+- `technical/config/stderr-logger.md` — `logging::init` in `main` (stderr, level/target/message, no `RUST_LOG`); effective level CLI → config → Warn; no `env_logger`.
 - `technical/config/shipped-language-locales.md` — ISS-56: all 10 `locales/*.yaml` in `Language::all()`; ja/zh_Hans title-bar and keyboard command keys; `language_all_matches_locale_files` + extended `locale_keys_exist_in_all_yaml`.
 - `technical/platform/macos-open-with.md` — macOS Finder Open With (#154); winit 0.30 openURLs inject + AE queue; cold/warm tab routing via `handle_macos_open_paths`; CLI escape hatch.
+- `technical/platform/os-open-target.md` — `platform::open_that` launches a path or URL via `ShellExecuteW`, `xdg-open`, or `/usr/bin/open` and returns immediately; the `open` crate is removed.
+- `technical/platform/font-name-table.md` — `platform::font_name` reads typographic family (name id 16, else 1), subfamily (17, else 2), and `OS/2` weight from TTF/OTF/TTC bytes without font-kit.
+- `technical/platform/system-fonts.md` — `platform::system_fonts` lists installed families and loads a face (Regular, then weight 400); `fonts.rs` uses it and `font-kit` is gone.
+- `technical/platform/known-paths.md` — `platform::config_dir` and `platform::home_dir` match `dirs` 5 env semantics for config, dialogs, and terminal cwd; the direct `dirs` dependency is removed.
+- `technical/platform/system-locale.md` — `platform::get_locale` reads the OS locale (`GetUserDefaultLocaleName` or `LC_*`/`LANG`) for first-run language and PDF Letter vs A4; the `sys-locale` crate is removed.
+- `technical/platform/console-interrupt.md` — `platform::ignore_ctrl_c` swallows console Ctrl+C (`SetConsoleCtrlHandler` / `SIGINT` only); Ctrl+Break and the PTY shell interrupt are unchanged; the `ctrlc` crate is removed.
 - `technical/platform/single-instance.md` — Single-instance OS lock + `OK` handshake (#186); `--new-instance` / `allow_multiple_instances` skip; Windows `instance.port` sidecar.
 - `technical/platform/qa-round2-clippy-hygiene.md` — Round 2 clippy: explicit `OpenOptions::truncate` on `instance.lock`; egui unit tests use `Context::run_ui` instead of deprecated `Context::run`.
 - `technical/platform/forwarded-open-owning-viewport.md` — ISS-34: single-instance forwarded open raises `viewport_for_tab` (owning window), not last-focused; deferred X11 Focus after IPC.
@@ -86,6 +94,7 @@
 - `technical/mermaid/issue-165-fixtures.md` — Manual QA and regression repros for #165 (fit-to-pane, dense layout, CJK titles, autonumber).
 - `technical/mermaid/grokbot-round2-fidelity-decisions.md` — GrokBot ISS-32/59/60 go/no-go: defer subgraph hierarchy to 0.3.2; ISS-59/60 → tasks 17/16; maps to mermaid PRD §12 and round 2 close-out §8.
 - `technical/viewers/csv-viewer.md` - CSV/TSV rendered table viewer; inline cell editing, Tab/Shift+Tab + arrow keyboard navigation, lazy parsing for large files, CSV-4 large-file banner predicate (`csv_large_file_raw_content_banner_visible`), and a full-content table-cache hash so a mid-file Raw edit survives the next cell commit (#196).
+- `technical/viewers/csv-rainbow-oklch.md` — In-tree OKLCH → linear sRGB for CSV rainbow column tints (`oklch_to_linear_srgb`); 12 hues, chroma 0.04; `palette` crate removed.
 - `technical/ui/settings-search-redesign.md` — Search-first Settings: stable `id_salt` per entry, frozen overview recents, Ctrl+F focus gate, sanitized `MAX_RECENTLY_CHANGED` (8).
 - `technical/ui/settings-search-initial-focus.md` — ISS-18: defer search focus on tab open, merge same-frame `Event::Text` after `request_focus`, skip global shortcuts during chord capture.
 - `technical/ui/settings-recently-changed-list.md` — Recently changed cap (8), keyboard rebind exclusion, and minimal-release T2-25 manual QA (ISS-16).
@@ -107,8 +116,12 @@
 
 ## Plans
 
-- `technical/planning/dependency-replacement-assessment.md` — Direct-crate audit: what Ferrite calls, what leaves the tree if a crate goes, and which ones are worth owning.
-- `v0.3.2-plan.md` — v0.3.2 order and model split. Math preview, `notify` 8.2.2, and the `serde_norway` swap landed 2026-11-18. Large-file steps 1–3 landed 2026-11-19. The 86 MB CSV sits at about 211 MB private about 10 seconds after launch (about 90 MB of commit for the rope). Wave 1 left after that is the 0.3.1 cosmetic bundle.
+- `technical/planning/dependency-replacement-assessment.md` — Direct-crate audit: what Ferrite calls, what leaves the tree if a crate goes, and which ones are worth owning; **Status** marks the PRD slice done and follow-ups open.
+- `technical/planning/dependency-cuts-slice-record.md` — Where ROADMAP, CHANGELOG, and the assessment record the completed `prd-dependency-cuts` slice vs open syntect/git2 work.
+- `technical/planning/unused-crate-removal.md` — Slice 1: `krilla-svg` and `poll-promise` dropped from `Cargo.toml`; `async-workers` is `tokio` only; `krilla` and `tiny-skia` unchanged.
+- `technical/planning/comrak-default-features.md` — Slice 2: `comrak` 0.22 with `default-features = false`; parser + `SyntaxHighlighterAdapter` unchanged; Ferrite syntect HTML; neither comrak nor Ferrite depends on `clap`.
+- `technical/planning/dependency-cuts-tree-gate.md` — Post-slice `cargo tree -i` acceptance for the ten removed crate names on the default host; optional `dirs` via `wry` under `--target all` only.
+- `v0.3.2-plan.md` — v0.3.2 order and model split. Math preview, `notify` 8.2.2, and the `serde_norway` swap landed 2026-11-18. Large-file steps 1–3 landed 2026-11-19. The dependency-cut slice landed 2026-11-28. The 86 MB CSV sits at about 211 MB private about 10 seconds after launch (about 90 MB of commit for the rope). Wave 1 left is the #214 panic, then the 0.3.1 cosmetic bundle.
 
 ## Feature PRDs
 
@@ -116,8 +129,10 @@
 - `ai-workflow/prds/prd-v0.3.2-large-file-memory-step2.md` — v0.3.2, implemented 2026-11-19: `Tab.document` is the only resident copy. A full string exists for save, export, or a scoped copy. The commit-size number is in step 3.
 - `ai-workflow/prds/prd-v0.3.2-large-file-memory-step3.md` — v0.3.2, implemented 2026-11-19: large files skip the full-string fold and outline scans, snippet checks read the caret line, and the open path purges mimalloc once. Release commit for the 86 MB CSV is about 211 MB private (about 184 MB working set) about 10 seconds after launch, roughly 90 MB above an empty window.
 - `ai-workflow/prds/prd-v0.3.2-math-preview.md` — v0.3.2: preview `$...$` / `$$...$$` via pulldown-latex and formulary (#191). Source stays LaTeX. No TeX engine, no PDF math.
+- `ai-workflow/prds/prd-v0.3.2-local-media.md` — v0.3.2: drop still images, animated GIF/WebP, and local video/audio into a note; play the common formats in the rendered view; backlinks panel lists which notes point at each file.
+- `ai-workflow/prds/prd-flowchart-orthogonal-routing.md` — v0.3.2 wave 2: in-tree orthogonal flowchart edges from the final rectangles, so `%% @pos` and a later drag recompute the same bends. No elkjs or mermaid.js.
 - `ai-workflow/prds/prd-local-graph.md` — Local graph (v0.3.3 candidate): concentric neighborhood of the active note from the backlink index; global vault graph is a capped follow-up.
-- `ai-workflow/prds/prd-dependency-cuts.md` — Drop `krilla-svg` and `poll-promise`, turn off comrak's default features, and replace `palette`, `open`, `dirs`, `sys-locale`, `ctrlc`, `env_logger`, `clap`, and `font-kit` with in-tree helpers.
+- `ai-workflow/prds/prd-dependency-cuts.md` — Implemented (2026-11-28): drop `krilla-svg` and `poll-promise`, turn off comrak's default features, and replace `palette`, `open`, `dirs`, `sys-locale`, `ctrlc`, `env_logger`, `clap`, and `font-kit` with in-tree helpers; fancy-regex and `git2` out of scope.
 - `ai-workflow/prds/prd-task-board.md` — Task board: Hub tasks as To do / Doing / Done columns, saved as `.ferrite/tasks.md`; drag checks the box.
 
 ## Release QA (v0.3.1)

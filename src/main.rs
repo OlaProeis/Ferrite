@@ -30,6 +30,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 rust_i18n::i18n!("locales", fallback = "en");
 
 mod app;
+mod cli;
 mod config;
 mod diag;
 mod editor;
@@ -37,6 +38,7 @@ mod error;
 mod export;
 mod files;
 mod fonts;
+mod logging;
 #[cfg(feature = "lsp")]
 mod lsp;
 #[cfg(not(feature = "lsp"))]
@@ -62,11 +64,11 @@ mod workers;
 mod workspaces;
 
 use app::FerriteApp;
-use clap::Parser;
-use config::{load_config, LogLevel};
+use cli::{parse_args, CliRequest};
+use config::load_config;
 use log::info;
 use rust_i18n::{set_locale, t};
-use std::path::PathBuf;
+use std::io::Write;
 use ui::get_app_icon;
 
 /// Ask the global allocator to aggressively return freed memory to the OS.
@@ -156,49 +158,35 @@ pub fn log_memory(label: &str) {
     );
 }
 
-/// Ferrite - A fast, lightweight text editor for Markdown, JSON, and more.
-#[derive(Parser, Debug)]
-#[command(name = "ferrite", version, about, long_about = None)]
-struct Cli {
-    /// Files or directory to open on startup.
-    ///
-    /// Pass one or more file paths to open them as tabs.
-    /// Pass a directory path to open it as a workspace.
-    #[arg(value_name = "PATH")]
-    paths: Vec<PathBuf>,
-
-    /// Set the log level for debugging.
-    ///
-    /// Overrides the log_level setting in config.json.
-    /// Valid values: debug, info, warn, error, off
-    #[arg(long, value_name = "LEVEL", value_parser = parse_log_level)]
-    log_level: Option<LogLevel>,
-
-    /// Start a new Ferrite process even if another instance is already running.
-    #[arg(long)]
-    new_instance: bool,
-}
-
-/// Parse a log level string into a LogLevel enum.
-fn parse_log_level(s: &str) -> Result<LogLevel, String> {
-    match s.to_lowercase().as_str() {
-        "debug" => Ok(LogLevel::Debug),
-        "info" => Ok(LogLevel::Info),
-        "warn" | "warning" => Ok(LogLevel::Warn),
-        "error" => Ok(LogLevel::Error),
-        "off" | "none" => Ok(LogLevel::Off),
-        _ => Err(format!(
-            "Invalid log level '{}'. Valid values: debug, info, warn, error, off",
-            s
-        )),
-    }
-}
-
 // Default window chrome is custom title bar (no native decorations). Linux/macOS users
 // can opt into native decorations via Settings → Appearance → Use system title bar.
 
 /// Application name constant.
 const APP_NAME: &str = "Ferrite";
+
+/// CLI parse outcome before the GUI starts (testable without `process::exit`).
+#[derive(Debug, PartialEq, Eq)]
+enum CliStartup {
+    Run(cli::ParsedCli),
+    /// Help text for stdout.
+    Help(String),
+    /// One line for stdout.
+    Version(String),
+    /// One line for stderr; non-zero exit in `main`.
+    Error(String),
+}
+
+fn resolve_cli_from_args<I>(args: I) -> CliStartup
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    match parse_args(args) {
+        Ok(CliRequest::Run(parsed)) => CliStartup::Run(parsed),
+        Ok(CliRequest::Help(h)) => CliStartup::Help(h.format()),
+        Ok(CliRequest::Version(line)) => CliStartup::Version(line),
+        Err(e) => CliStartup::Error(e.message().to_string()),
+    }
+}
 
 fn main() -> eframe::Result<()> {
     // Trace file works in release (no console on Windows). Check %TEMP%\ferrite_startup_trace.log
@@ -216,7 +204,21 @@ fn main() -> eframe::Result<()> {
     platform::macos::init_app_delegate();
 
     // Parse CLI arguments first (before logging, so --help/--version work without config)
-    let cli = Cli::parse();
+    let cli = match resolve_cli_from_args(std::env::args_os()) {
+        CliStartup::Run(parsed) => parsed,
+        CliStartup::Help(text) => {
+            let _ = std::io::stdout().write_all(text.as_bytes());
+            std::process::exit(0);
+        }
+        CliStartup::Version(line) => {
+            println!("{line}");
+            std::process::exit(0);
+        }
+        CliStartup::Error(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
 
     // CLI paths. macOS Finder Open With paths usually arrive later (during
     // AppKit finish-launching); an early drain here is typically empty. The
@@ -250,9 +252,7 @@ fn main() -> eframe::Result<()> {
 
     // Set up Ctrl+C handler to prevent the app from closing when running from console.
     // We handle Ctrl+C internally in the integrated terminal.
-    let _ = ctrlc::set_handler(|| {
-        log::debug!("Ctrl+C received in console, ignoring to prevent app exit");
-    });
+    platform::ignore_ctrl_c();
 
     // Apply saved language setting for i18n
     set_locale(settings.language.locale_code());
@@ -260,10 +260,8 @@ fn main() -> eframe::Result<()> {
     // Determine effective log level: CLI > config > default (Warn)
     let effective_log_level = cli.log_level.unwrap_or(settings.log_level);
 
-    // Initialize logging with the effective log level
-    env_logger::Builder::new()
-        .filter_level(effective_log_level.to_level_filter())
-        .init();
+    // Initialize logging with the effective log level (no RUST_LOG)
+    logging::init(effective_log_level.to_level_filter()).expect("logger init");
 
     info!("Starting {}", APP_NAME);
     if diag::enabled() {
@@ -385,4 +383,44 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod cli_startup_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn resolve(argv: &[&str]) -> CliStartup {
+        let os: Vec<OsString> = std::iter::once(OsString::from("ferrite"))
+            .chain(argv.iter().map(|s| OsString::from(*s)))
+            .collect();
+        resolve_cli_from_args(os)
+    }
+
+    #[test]
+    fn resolve_help_version_and_error_without_gui() {
+        match resolve(&["--help"]) {
+            CliStartup::Help(t) => assert!(t.contains("Usage: ferrite")),
+            other => panic!("expected Help, got {other:?}"),
+        }
+        match resolve(&["--version"]) {
+            CliStartup::Version(v) => assert!(v.starts_with("ferrite ")),
+            other => panic!("expected Version, got {other:?}"),
+        }
+        match resolve(&["--nope"]) {
+            CliStartup::Error(msg) => {
+                assert_eq!(msg, "error: unexpected argument '--nope' found")
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_run_maps_flags_and_paths() {
+        let CliStartup::Run(p) = resolve(&["--new-instance", "a.md"]) else {
+            panic!("expected Run");
+        };
+        assert!(p.new_instance);
+        assert_eq!(p.paths, vec![std::path::PathBuf::from("a.md")]);
+    }
 }

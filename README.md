@@ -125,6 +125,8 @@ This transparency is intentional — I want others to learn from (and improve up
 
 > ✨ **v0.3.1 (latest, November 11, 2026):** Inline **YouTube video embeds**. **Multi-window**. Mermaid second wave (git graph rewrite, diagram popup, fit-to-pane, `autonumber`, `linkStyle interpolate basis`). **CSV cell editing**. **GitHub HTML subset** and HTML entities. **GFM table alignment**. **Preview lock**. **Search-first Settings** with corruption-safe `config.json`. **Spellcheck**. Separate **Rendered** and **terminal** fonts. **Tab / Shift+Tab indent**. **Emoji** fallback. **Clipboard image paste**. **Reload from Disk**. **CRLF preserved** on edit and save. **Arrow keys** and **Find** in the rendered preview. **macOS Finder Open With**. Typing-run undo. Linux QA close-out (four rounds). Late fixes: encoding save/switch no longer drops or mangles text ([#197](https://github.com/OlaProeis/Ferrite/issues/197), [#198](https://github.com/OlaProeis/Ferrite/issues/198)), CSV cell commits keep mid-file Raw edits ([#196](https://github.com/OlaProeis/Ferrite/issues/196)), rendered list items show nested blocks and keep wrapped lines. LSP stays deferred to v0.3.2+. Linux YouTube Error 153 is deferred to v0.3.2. See [CHANGELOG.md](CHANGELOG.md) § [0.3.1](CHANGELOG.md#031---2026-11-11) and [ROADMAP.md](ROADMAP.md).
 
+> 🚧 **v0.3.2 (in progress, `0.3.2-experimental`):** Math preview. Large files stay one rope (the 86 MB CSV sits about 90 MB above an empty window). YAML via `serde_norway`. **Fewer dependencies:** removed `krilla-svg`, `poll-promise`, `palette`, `open`, `dirs`, `sys-locale`, `ctrlc`, `env_logger`, `clap`, and `font-kit`, and turned comrak's default features off. Links, the config folder, the font list, preview, PDF, and CSV rainbow colors behave as before. Syntax highlighting still uses syntect, and git still uses `git2`. See [CHANGELOG.md](CHANGELOG.md) § [Unreleased](CHANGELOG.md#unreleased) and [ROADMAP.md](ROADMAP.md) § Fewer third-party crates.
+
 > 📦 **v0.3.0:** **eframe / egui 0.34.2** platform refresh. **PDF + themed HTML export**. **Executable code blocks** (`▶ Run`). **Rendered edit session**. **Split-view scroll sync**. **User accent color**. **Mermaid** insert toolbar and flowchart polish. **Phosphor icons**. **Session recovery**. **Quick note workflow**. See [CHANGELOG.md](CHANGELOG.md) § 0.3.0.
 
 > 📦 **v0.2.6 Highlights:** Custom Editor Engine with virtual scrolling, Multi-Cursor Editing, Code Folding, IME/CJK input improvements. On the v0.3.2 branch a large file stays one rope: the 86 MB CSV sits about 90 MB above an empty window, not 1× the file. See [CHANGELOG.md](CHANGELOG.md) § [Unreleased](CHANGELOG.md#unreleased).
@@ -672,7 +674,7 @@ git push origin feature/your-feature
 
 ## Tech Stack
 
-Built with Rust 1.92+, egui/eframe for GUI, comrak for Markdown parsing, ropey for rope-based text editing, and syntect for syntax highlighting.
+Built with Rust 1.92+, egui/eframe for GUI, comrak for Markdown parsing, ropey for rope-based text editing, and syntect for syntax highlighting. On the v0.3.2 branch, opening a path or URL, config and home directories, the OS locale, console Ctrl+C, logging, CLI flags, system fonts, and CSV rainbow colors are in-tree helpers. `comrak` is 0.22 with default features off.
 
 <details>
 <summary><strong>Full tech stack</strong></summary>
@@ -682,14 +684,14 @@ Built with Rust 1.92+, egui/eframe for GUI, comrak for Markdown parsing, ropey f
 | Language | Rust 1.92+ |
 | GUI Framework | egui 0.34 + eframe 0.34 |
 | Text Buffer | ropey 1.6 (rope data structure) |
-| Markdown Parser | comrak 0.22 |
+| Markdown Parser | comrak 0.22 (default features off) |
 | Syntax Highlighting | syntect 5.1 + two-face 0.5 |
 | Git Integration | git2 0.19 |
 | Terminal PTY | portable-pty 0.8 |
 | Terminal ANSI Parser | vte 0.13 |
 | Encoding Detection | encoding_rs 0.8 + chardetng 0.1 |
-| Internationalization | rust-i18n 3 + sys-locale 0.3 |
-| CLI Parsing | clap 4 |
+| Internationalization | rust-i18n 3; OS locale via `platform::get_locale` |
+| CLI Parsing | in-tree (`src/cli.rs`) |
 | File Dialogs | rfd 0.14 |
 | Clipboard | arboard 3 |
 | File Watching | notify 6 |
@@ -698,8 +700,8 @@ Built with Rust 1.92+, egui/eframe for GUI, comrak for Markdown parsing, ropey f
 | Hashing | blake3 1.5 (Mermaid caching) |
 | Date/Time | chrono 0.4 |
 | CSV Parsing | csv 1.3 |
-| Color Palette | palette 0.7 |
-| Font Enumeration | font-kit 0.14 |
+| CSV rainbow colors | in-tree OKLCH (`src/util/oklch.rs`) |
+| Font Enumeration | in-tree (`src/platform/system_fonts.rs`) |
 | Allocator (Windows) | mimalloc 0.1 |
 | Allocator (Unix) | tikv-jemallocator 0.6 |
 

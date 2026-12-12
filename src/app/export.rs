@@ -128,7 +128,7 @@ impl FerriteApp {
                     );
 
                     if html_opts.open_after_export {
-                        if let Err(e) = open::that(&path) {
+                        if let Err(e) = crate::platform::open_that(&path) {
                             warn!("Failed to open exported file: {}", e);
                         }
                     }
@@ -258,7 +258,7 @@ impl FerriteApp {
                         2.5,
                     );
                     if options.open_after_export {
-                        if let Err(e) = open::that(&path) {
+                        if let Err(e) = crate::platform::open_that(&path) {
                             warn!("Failed to open exported PDF: {}", e);
                         }
                     }

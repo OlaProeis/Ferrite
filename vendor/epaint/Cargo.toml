@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.92"
 name = "epaint"
-version = "0.34.2"
+version = "0.34.3"
 authors = ["Emil Ernerfeldt <emil.ernerfeldt@gmail.com>"]
 build = false
 include = [
@@ -97,15 +97,15 @@ version = "0.2.11"
 optional = true
 
 [dependencies.ecolor]
-version = "0.34.2"
+version = "0.34.3"
 default-features = false
 
 [dependencies.emath]
-version = "0.34.2"
+version = "0.34.3"
 default-features = false
 
 [dependencies.epaint_default_fonts]
-version = "0.34.2"
+version = "0.34.3"
 optional = true
 
 [dependencies.font-types]

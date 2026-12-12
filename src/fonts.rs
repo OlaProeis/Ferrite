@@ -6,7 +6,7 @@
 //! ## Font Selection Features
 //!
 //! - Built-in fonts: Inter (proportional) and JetBrains Mono (monospace)
-//! - Custom system font selection via font-kit
+//! - Custom system font selection from installed family files
 //! - CJK regional font preferences for correct glyph variants
 //! - Runtime font reloading without restart
 
@@ -35,9 +35,6 @@ const JETBRAINS_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-R
 const JETBRAINS_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
 const JETBRAINS_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf");
 const JETBRAINS_BOLD_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-BoldItalic.ttf");
-
-/// Cache for system font list (expensive to compute, do once)
-static SYSTEM_FONTS_CACHE: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Cached raw bytes of loaded custom fonts, keyed `"custom:<family>"`.
 /// Stored as leaked `&'static [u8]` so `ttf_bytes_for_font_id_shaping` can return `&'static [u8]`.
@@ -821,11 +818,6 @@ pub fn are_complex_script_fonts_loaded() -> bool {
 // System Font Detection
 // ─────────────────────────────────────────────────────────────────────────────
 
-use font_kit::family_name::FamilyName;
-use font_kit::handle::Handle;
-use font_kit::properties::Properties;
-use font_kit::source::SystemSource;
-
 // NanumGothic bundled fallback removed per user request.
 // We strictly rely on system fonts now.
 
@@ -849,23 +841,11 @@ fn load_system_font_with_preference(
             }
         }
     }
-    let source = SystemSource::new();
     for family in candidates {
         info!("Attempting to load system font: {}", family);
-        if let Ok(handle) =
-            source.select_best_match(&[FamilyName::Title(family.to_string())], &Properties::new())
-        {
-            match handle {
-                Handle::Path { path, .. } => {
-                    info!("Found system font at: {:?}", path);
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        return Some(FontData::from_owned(bytes));
-                    }
-                }
-                Handle::Memory { bytes, .. } => {
-                    info!("Found system font in memory ({} bytes)", bytes.len());
-                    return Some(FontData::from_owned(bytes.to_vec()));
-                }
+        if let Ok(bytes) = read_system_font_bytes(family) {
+            if !bytes.is_empty() {
+                return Some(FontData::from_owned(bytes));
             }
         }
     }
@@ -913,30 +893,20 @@ fn validate_emoji_font_bytes(bytes: &[u8], family_name: &str) -> Result<u32, Str
 
 /// Load and validate the OS emoji font once per process.
 fn load_emoji_font_validated() -> Option<FontData> {
-    let source = SystemSource::new();
     for family in EMOJI_FONT_CANDIDATES {
         info!("Attempting to load system emoji font: {}", family);
-        if let Ok(handle) =
-            source.select_best_match(&[FamilyName::Title(family.to_string())], &Properties::new())
-        {
-            let raw_bytes = match handle {
-                Handle::Path { path, .. } => {
-                    info!("Found system emoji font at: {:?}", path);
-                    std::fs::read(&path).ok()?
-                }
-                Handle::Memory { bytes, .. } => {
-                    info!("Found system emoji font in memory ({} bytes)", bytes.len());
-                    bytes.to_vec()
-                }
-            };
-            if raw_bytes.is_empty() {
-                continue;
-            }
-            let index = validate_emoji_font_bytes(&raw_bytes, family).ok()?;
-            let mut data = FontData::from_owned(raw_bytes);
-            data.index = index;
-            return Some(data);
+        let Ok(raw_bytes) = read_system_font_bytes(family) else {
+            continue;
+        };
+        if raw_bytes.is_empty() {
+            continue;
         }
+        let Ok(index) = validate_emoji_font_bytes(&raw_bytes, family) else {
+            continue;
+        };
+        let mut data = FontData::from_owned(raw_bytes);
+        data.index = index;
+        return Some(data);
     }
     None
 }
@@ -1162,31 +1132,18 @@ fn validate_font_bytes(bytes: &[u8], family_name: &str) -> Result<(), String> {
     }
 }
 
-/// Load a specific system font by exact family name.
+fn read_system_font_bytes(family_name: &str) -> Result<Vec<u8>, String> {
+    crate::platform::system_fonts::load_system_font_by_name(family_name)
+}
+
+/// Load a specific system font by family name.
 ///
 /// Returns `Ok(FontData)` on success, or `Err(message)` describing why it failed.
-/// Validates font bytes and wraps font-kit calls in `catch_unwind` for safety.
+/// Collections (`.ttc` / `.otc`) are rejected here; emoji loading accepts them separately.
 fn load_system_font_by_name(family_name: &str) -> Result<FontData, String> {
-    let source = SystemSource::new();
-
     info!("Attempting to load custom font: {}", family_name);
-    let handle = source
-        .select_best_match(
-            &[FamilyName::Title(family_name.to_string())],
-            &Properties::new(),
-        )
+    let raw_bytes = read_system_font_bytes(family_name)
         .map_err(|_| format!("Font '{family_name}' not found on system"))?;
-
-    let raw_bytes = match handle {
-        Handle::Path { ref path, .. } => {
-            info!("Found custom font at: {:?}", path);
-            std::fs::read(path).map_err(|e| format!("Failed to read font file {:?}: {e}", path))?
-        }
-        Handle::Memory { ref bytes, .. } => {
-            info!("Found custom font in memory ({} bytes)", bytes.len());
-            bytes.to_vec()
-        }
-    };
 
     if raw_bytes.is_empty() {
         return Err(format!("Font '{family_name}' file is empty"));
@@ -1384,35 +1341,7 @@ fn register_custom_fonts(fonts: &mut FontDefinitions, selection: &FontSelection)
 /// This function caches the result since font enumeration is expensive.
 /// The list is sorted alphabetically and deduplicated.
 pub fn list_system_fonts() -> &'static [String] {
-    SYSTEM_FONTS_CACHE.get_or_init(|| {
-        let mut families = std::collections::HashSet::new();
-        let source = SystemSource::new();
-
-        info!("Enumerating system fonts...");
-
-        match source.all_families() {
-            Ok(family_names) => {
-                for name in family_names {
-                    // Filter out internal/system fonts that users typically don't want
-                    if !name.starts_with('.')
-                        && !name.starts_with("System")
-                        && !name.contains("LastResort")
-                    {
-                        families.insert(name);
-                    }
-                }
-            }
-            Err(e) => {
-                warn!("Failed to enumerate system fonts: {}", e);
-            }
-        }
-
-        let mut sorted: Vec<String> = families.into_iter().collect();
-        sorted.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-
-        info!("Found {} system font families", sorted.len());
-        sorted
-    })
+    crate::platform::system_fonts::list_system_fonts()
 }
 
 /// Check if a font family name is available on the system.
@@ -3113,6 +3042,11 @@ pub fn styled_font_id(size: f32, bold: bool, italic: bool, editor_font: &EditorF
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_face_bytes_pass_magic_check() {
+        validate_font_bytes(INTER_REGULAR, "Inter").expect("Inter Regular magic");
+    }
 
     #[test]
     fn test_create_font_definitions() {

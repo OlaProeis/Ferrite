@@ -5872,7 +5872,7 @@ impl<'a> RenderedLinkWidget<'a> {
 
 fn open_link_target(target: &OpenableLinkTarget) -> std::io::Result<()> {
     match target {
-        OpenableLinkTarget::WebUrl(url) => open::that(url),
+        OpenableLinkTarget::WebUrl(url) => crate::platform::open_that(url),
         OpenableLinkTarget::LocalPath(path) => open_in_file_manager(path),
     }
 }

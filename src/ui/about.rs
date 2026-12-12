@@ -315,7 +315,7 @@ impl AboutPanel {
                     .on_hover_text(t!("about.github_tooltip"))
                     .clicked()
                 {
-                    let _ = open::that(GITHUB_REPO);
+                    let _ = crate::platform::open_that(GITHUB_REPO);
                 }
             });
 
@@ -326,7 +326,7 @@ impl AboutPanel {
                     .on_hover_text(t!("about.issue_tooltip"))
                     .clicked()
                 {
-                    let _ = open::that(format!("{}/issues/new", GITHUB_REPO));
+                    let _ = crate::platform::open_that(format!("{}/issues/new", GITHUB_REPO));
                 }
             });
 
@@ -404,7 +404,7 @@ impl AboutPanel {
                     .on_hover_text(t!("about.mermaid.doc_tooltip"))
                     .clicked()
                 {
-                    let _ = open::that(MERMAID_DOC_URL);
+                    let _ = crate::platform::open_that(MERMAID_DOC_URL);
                 }
             });
             ui.add_space(16.0);

@@ -5,9 +5,9 @@
 ## Environment
 - **Project:** markDownNotepad
 - **Project root:** `G:\DEV\markDownNotepad`
-- **Tech stack:** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** ** Rust / eframe / egui — See `ai-context.md`
+- **Tech stack:** Rust / eframe / egui — See `ai-context.md`
 - **Context file:** Cyclopsctl prepends `ai-context.md` automatically — follow its implementation rules.
-- **Branch:** `0.3.1-experimental`
+- **Branch:** `0.3.2-experimental`
 - **Tasks CLI:** `cyclopsctl tasks ... --project-root G:\DEV\markDownNotepad`
 
 ## Status: Task queue complete

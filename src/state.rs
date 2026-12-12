@@ -398,9 +398,9 @@ pub fn should_open_externally(path: &Path, bytes: &[u8]) -> bool {
 
 /// Launch the OS default application for `path` and show a toast (success or error).
 ///
-/// Returns `true` when `open::that` succeeded.
+/// Returns `true` when the OS handler accepted the path.
 pub fn complete_external_file_open(state: &mut AppState, path: &Path, app_time: f64) -> bool {
-    match open::that(path) {
+    match crate::platform::open_that(path) {
         Ok(()) => {
             info!("Opened in default application: {}", path.display());
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");

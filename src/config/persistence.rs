@@ -152,7 +152,7 @@ pub fn get_config_dir() -> Result<PathBuf> {
     }
 
     // Fall back to system config directory
-    dirs::config_dir()
+    crate::platform::config_dir()
         .map(|base| base.join(APP_NAME))
         .ok_or(Error::ConfigDirNotFound)
 }

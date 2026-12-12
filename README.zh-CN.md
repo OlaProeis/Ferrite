@@ -591,14 +591,14 @@ Rust 1.70+，egui/eframe 图形界面，comrak Markdown 解析，ropey 绳索文
 | 语言 | Rust 1.70+ |
 | GUI | egui 0.28 + eframe 0.28 |
 | 文本缓冲 | ropey 1.6 |
-| Markdown 解析 | comrak 0.22 |
+| Markdown 解析 | comrak 0.22（关闭默认特性） |
 | 语法高亮 | syntect 5.1 + two-face 0.5 |
 | Git | git2 0.19 |
 | 终端 PTY | portable-pty 0.8 |
 | 终端 ANSI | vte 0.13 |
 | 编码检测 | encoding_rs 0.8 + chardetng 0.1 |
-| 国际化 | rust-i18n 3 + sys-locale 0.3 |
-| CLI | clap 4 |
+| 国际化 | rust-i18n 3；系统区域设置经由 `platform::get_locale` |
+| CLI | 内建（`src/cli.rs`） |
 | 文件对话框 | rfd 0.14 |
 | 剪贴板 | arboard 3 |
 | 文件监视 | notify 6 |
@@ -607,8 +607,8 @@ Rust 1.70+，egui/eframe 图形界面，comrak Markdown 解析，ropey 绳索文
 | 哈希 | blake3 1.5（Mermaid 缓存） |
 | 日期时间 | chrono 0.4 |
 | CSV 解析 | csv 1.3 |
-| 调色 | palette 0.7 |
-| 字体枚举 | font-kit 0.14 |
+| CSV 彩虹列颜色 | 内置 OKLCH（`src/util/oklch.rs`） |
+| 字体枚举 | 内置（`src/platform/system_fonts.rs`） |
 | 分配器 (Windows) | mimalloc 0.1 |
 | 分配器 (Unix) | tikv-jemallocator 0.6 |
 

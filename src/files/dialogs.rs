@@ -230,7 +230,7 @@ fn resolve_initial_dir(initial_dir: Option<&PathBuf>) -> Option<PathBuf> {
     // Fallback: use $HOME so the portal dialog has a navigable starting point.
     // This is especially important in Flatpak where the default may be
     // a sandbox-internal path the user can't browse from.
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = crate::platform::home_dir() {
         if home.is_dir() {
             return Some(home);
         }

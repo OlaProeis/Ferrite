@@ -1,6 +1,6 @@
 {
   "git": {
-    "sha1": "ac5e932287430f8944519ab99fcaf1ae1400fcea"
+    "sha1": "65cb282a198d2dd72b6ca2346cc73eba45b7a830"
   },
   "path_in_vcs": "crates/epaint"
 }

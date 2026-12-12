@@ -1247,14 +1247,14 @@ impl Language {
 
     /// Detect the best language based on system locale.
     ///
-    /// Uses `sys_locale::get_locale()` to detect the system's preferred language,
+    /// Uses [`crate::platform::get_locale`] to detect the system's preferred language,
     /// then maps it to an available `Language` variant. Falls back to English
     /// if the system locale is unavailable or not supported.
     ///
     /// This should only be called on first run (when no config exists) to avoid
     /// overriding user preferences.
     pub fn from_system_locale() -> Language {
-        sys_locale::get_locale()
+        crate::platform::get_locale()
             .and_then(|locale| {
                 log::debug!("Detected system locale: {}", locale);
                 Self::from_locale_code(&locale)

@@ -183,7 +183,7 @@ impl TerminalPty {
             cmd.cwd(dir);
         } else if let Ok(cwd) = std::env::current_dir() {
             cmd.cwd(cwd);
-        } else if let Some(home) = dirs::home_dir() {
+        } else if let Some(home) = crate::platform::home_dir() {
             cmd.cwd(home);
         }
 

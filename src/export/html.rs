@@ -988,6 +988,48 @@ mod tests {
     }
 
     #[test]
+    fn comrak_minimal_features_html_export_gfm_and_syntax() {
+        let md = "\
+| Key | Value |
+| --- | ----- |
+| a   | b     |
+
+- [ ] open task
+
+See note[^1].
+
+[^1]: Footnote body.
+
+```rust
+let x = 1;
+```
+";
+        let c = ThemeColors::light();
+        let html = generate_html_document(md, Some("GFM"), &c, true, ParagraphIndent::Off).unwrap();
+
+        assert!(
+            html.contains("<table"),
+            "expected GFM table in export\n{html}"
+        );
+        assert!(
+            html.contains("type=\"checkbox\""),
+            "expected task-list checkbox in export\n{html}"
+        );
+        assert!(
+            html.contains("footnote"),
+            "expected footnote markup in export\n{html}"
+        );
+        assert!(
+            html.contains("language-rust") && html.contains("<span style=\""),
+            "expected Ferrite syntect-highlighted fence in export\n{html}"
+        );
+        assert!(
+            html.contains(">let</span>"),
+            "expected rust source in fence\n{html}"
+        );
+    }
+
+    #[test]
     fn test_color32_to_css() {
         let c = eframe::egui::Color32::from_rgb(1, 2, 3);
         assert!(color32_to_css(c).contains("1"));

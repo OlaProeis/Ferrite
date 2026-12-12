@@ -62,7 +62,7 @@ impl PdfPageSize {
     /// Default page size derived from the system locale: US locales get Letter,
     /// everything else gets A4.
     pub fn locale_default() -> Self {
-        if let Some(loc) = sys_locale::get_locale() {
+        if let Some(loc) = crate::platform::get_locale() {
             let lower = loc.to_ascii_lowercase();
             if lower.ends_with("-us") || lower == "en-us" {
                 return PdfPageSize::UsLetter;

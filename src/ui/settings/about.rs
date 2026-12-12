@@ -179,7 +179,7 @@ fn about_contents(panel: &mut SettingsPanel, ui: &mut Ui, ctx: &egui::Context) {
                         .button(t!("settings.about.view_release").to_string())
                         .clicked()
                     {
-                        let _ = open::that(&url);
+                        let _ = crate::platform::open_that(&url);
                     }
                 });
             ui.add_space(8.0);
@@ -220,19 +220,19 @@ fn about_contents(panel: &mut SettingsPanel, ui: &mut Ui, ctx: &egui::Context) {
         .link(t!("settings.about.all_releases").to_string())
         .clicked()
     {
-        let _ = open::that("https://github.com/OlaProeis/Ferrite/releases");
+        let _ = crate::platform::open_that("https://github.com/OlaProeis/Ferrite/releases");
     }
     if ui
         .link(format!("🐛 {}", t!("settings.about.report_issue")))
         .clicked()
     {
-        let _ = open::that("https://github.com/OlaProeis/Ferrite/issues");
+        let _ = crate::platform::open_that("https://github.com/OlaProeis/Ferrite/issues");
     }
     if ui
         .link(format!("📖 {}", t!("settings.about.source_code")))
         .clicked()
     {
-        let _ = open::that("https://github.com/OlaProeis/Ferrite");
+        let _ = crate::platform::open_that("https://github.com/OlaProeis/Ferrite");
     }
 
     ui.add_space(12.0);

@@ -884,7 +884,7 @@ fn create_child_webview(
         // the embed WebView never spawns new native windows.
         .with_new_window_req_handler(|url, _features| {
             if url.starts_with("https://") || url.starts_with("http://") {
-                if let Err(e) = open::that(&url) {
+                if let Err(e) = crate::platform::open_that(&url) {
                     error!("Failed to open video link in browser '{}': {}", url, e);
                 }
             }
@@ -1518,7 +1518,7 @@ fn draw_play_overlay(ui: &Ui, rect: Rect) {
 
 fn handle_video_click(ui: &mut Ui, response: &Response, url: &str) {
     if response.clicked() {
-        if let Err(e) = open::that(url) {
+        if let Err(e) = crate::platform::open_that(url) {
             error!("Failed to open video URL '{}': {}", url, e);
         }
         ui.memory_mut(|mem| {
@@ -1562,7 +1562,7 @@ fn render_text_fallback(
                 );
                 if link.on_hover_cursor(CursorIcon::PointingHand).clicked() && !info.url.is_empty()
                 {
-                    if let Err(e) = open::that(&info.url) {
+                    if let Err(e) = crate::platform::open_that(&info.url) {
                         error!("Failed to open video URL '{}': {}", info.url, e);
                     }
                     ui.memory_mut(|mem| {

@@ -1,6 +1,18 @@
 //! Platform-specific functionality
 
+pub mod console_interrupt;
+pub mod font_name;
+pub mod known_paths;
+pub mod open_target;
 pub mod primary_selection;
+pub mod system_fonts;
+pub mod system_locale;
+
+pub use console_interrupt::ignore_ctrl_c;
+pub use known_paths::{config_dir, home_dir};
+
+pub use open_target::open_that;
+pub use system_locale::get_locale;
 
 #[allow(unused_imports)] // `set_primary` / decision are Linux-only call sites
 pub use primary_selection::{get_primary, primary_publish_decision, set_primary};
