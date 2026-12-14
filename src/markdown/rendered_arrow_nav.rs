@@ -158,6 +158,19 @@ fn push_paragraph_block(out: &mut Vec<BlockRef>, node: &MarkdownNode) {
     }
 }
 
+/// A list item with no content of its own (`- ` / `-   `): no paragraph and no
+/// blocks besides nested lists or a task marker. It still gets an (empty) editable
+/// block on its marker line, so it can be clicked and reached with the arrow keys;
+/// otherwise only the bullet is drawn and the line is unreachable in rendered view.
+pub(crate) fn list_item_is_blank(item: &MarkdownNode) -> bool {
+    item.children.iter().all(|c| {
+        matches!(
+            c.node_type,
+            MarkdownNodeType::List { .. } | MarkdownNodeType::TaskItem { .. }
+        )
+    })
+}
+
 fn collect_list_items(out: &mut Vec<BlockRef>, list_node: &MarkdownNode) {
     for (idx, child) in list_node.children.iter().enumerate() {
         let should = matches!(
@@ -206,7 +219,7 @@ fn collect_list_items(out: &mut Vec<BlockRef>, list_node: &MarkdownNode) {
                 .map(|c| c.text_content())
                 .collect::<Vec<_>>()
                 .join("");
-            if !text.is_empty() {
+            if !text.is_empty() || list_item_is_blank(child) {
                 out.push(BlockRef::ListItem {
                     line: child.start_line,
                     item: idx as u32,
@@ -409,6 +422,17 @@ mod tests {
         // List items come before the trailing paragraph.
         let last = blocks.last().copied();
         assert_eq!(last, Some(BlockRef::Paragraph { line: 4 }));
+    }
+
+    #[test]
+    fn collect_blank_list_items_are_navigable() {
+        // Shape of a user file: blank `- ` / `-   ` bullets between a table and text.
+        let doc = parse_markdown("- \n\n-          \n\n- App\n\nPara\n").unwrap();
+        let lines: Vec<usize> = collect_navigable_blocks(&doc.root)
+            .iter()
+            .map(|b| block_nav_line(*b))
+            .collect();
+        assert_eq!(lines, vec![1, 3, 5, 7], "blank bullets must be reachable");
     }
 
     #[test]

@@ -2569,9 +2569,14 @@ fn request_table_cell_focus(
             }
         }
     }
-    let cell_id = table_id.with("cell").with(row).with(col);
-    ui.memory_mut(|m| m.request_focus(cell_id));
+    // Do NOT call `request_focus(cell_id)` here: this runs while the cell is still in
+    // display mode, so no widget with `cell_id` exists this frame. egui would then
+    // report a focused node that is missing from the AccessKit tree, and
+    // accesskit_consumer panics ("Focused ID … is not in the node list") whenever an
+    // accessibility client is active. The TextEdit claims focus next frame via
+    // `pending_focus` (`wants_focus` → `response.request_focus()`).
     edit_state.pending_focus = Some((row, col));
+    ui.ctx().request_repaint();
     edit_state.pending_cursor_char = cursor_char;
     global.pending_cell = Some((table_id, row, col));
 }

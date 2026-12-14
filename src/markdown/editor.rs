@@ -970,6 +970,33 @@ fn locked_preview_arrow_scroll_target(
     ((target - current_offset).abs() > 0.5).then_some(target)
 }
 
+/// Scroll offset that brings an arrow-nav target block into view, or `None` to stay put.
+///
+/// `block_top..block_bottom` and `viewport` are in scroll-content coordinates.
+/// A block that already shows at least [`ARROW_NAV_MIN_VISIBLE_PX`] is left where it
+/// is; otherwise its top goes near the top of the view. The offset is clamped to the
+/// real scroll range: egui draws one frame at an out-of-range offset before clamping,
+/// so the old unconditional `top - 8` jumped the page on every Up/Down in a short
+/// document (content above the target vanished for a frame, then snapped back).
+fn arrow_nav_scroll_offset(
+    block_top: f32,
+    block_bottom: f32,
+    viewport: egui::Rect,
+    total_height: f32,
+) -> Option<f32> {
+    let visible_px = block_bottom.min(viewport.max.y) - block_top.max(viewport.min.y);
+    let needed = (block_bottom - block_top).min(ARROW_NAV_MIN_VISIBLE_PX);
+    if visible_px >= needed {
+        return None;
+    }
+    let max_offset = (total_height - viewport.height()).max(0.0);
+    let target = (block_top - 8.0).clamp(0.0, max_offset);
+    ((target - viewport.min.y).abs() > 0.5).then_some(target)
+}
+
+/// How much of a block must show for arrow navigation to leave the scroll alone.
+const ARROW_NAV_MIN_VISIBLE_PX: f32 = 24.0;
+
 fn apply_pending_arrow_navigation(
     ui: &mut Ui,
     session: &mut RenderedEditSession,
@@ -978,6 +1005,7 @@ fn apply_pending_arrow_navigation(
     nav_scroll_id: egui::Id,
     culling: Option<&ViewportCullingState>,
     scroll_rect: egui::Rect,
+    viewport: egui::Rect,
 ) {
     if matches!(
         session.active,
@@ -1087,14 +1115,21 @@ fn apply_pending_arrow_navigation(
         target_line
     );
     if let Some(cs) = culling {
-        if let Some(y) =
-            scroll_y_for_source_line(&cs.block_line_ranges, &cs.block_start_y, target_line)
+        if let Some(idx) = cs
+            .block_line_ranges
+            .iter()
+            .position(|&(s, e)| s <= target_line && target_line <= e)
         {
-            let offset = (y - 8.0).max(0.0);
-            ui.memory_mut(|m| {
-                m.data.insert_temp(nav_scroll_id, offset);
-            });
-            ui.ctx().request_repaint();
+            let top = cs.block_start_y.get(idx).copied();
+            let height = cs.block_heights.get(idx).copied().unwrap_or(0.0);
+            if let Some(offset) = top.and_then(|top| {
+                arrow_nav_scroll_offset(top, top + height, viewport, cs.total_height)
+            }) {
+                ui.memory_mut(|m| {
+                    m.data.insert_temp(nav_scroll_id, offset);
+                });
+                ui.ctx().request_repaint();
+            }
         }
     }
 
@@ -2277,6 +2312,7 @@ impl<'a> MarkdownEditor<'a> {
                             nav_scroll_id,
                             culling_for_nav,
                             ui.clip_rect(),
+                            viewport,
                         );
                     }
 
@@ -3289,21 +3325,28 @@ fn seed_edit_state_for_active_block(
     let Some(node) = find_block_node_for_ref(&doc.root, block, line) else {
         return;
     };
-    let text = match block {
-        BlockRef::Heading { .. } => crate::markdown::parser::heading_plain_text(node),
+    let (text, end_line) = match block {
+        BlockRef::Heading { .. } => (
+            crate::markdown::parser::heading_plain_text(node),
+            node.end_line,
+        ),
         BlockRef::ListItem { .. } | BlockRef::FormattedListItem { .. } => {
             // Only a paragraph's span is item text; a container fallback node
-            // (item / list) also covers nested lists.
+            // (item / list) also covers nested lists. The registered span is the
+            // range a commit replaces, so it must not cover them either.
             let end = if matches!(node.node_type, MarkdownNodeType::Paragraph) {
                 node.end_line
             } else {
                 line
             };
-            extract_list_item_content(source, line, end)
+            (extract_list_item_content(source, line, end), end)
         }
-        _ => extract_paragraph_content(source, node.start_line, node.end_line),
+        _ => (
+            extract_paragraph_content(source, node.start_line, node.end_line),
+            node.end_line,
+        ),
     };
-    edit_state.add_node(text, node.start_line, node.end_line);
+    edit_state.add_node(text, node.start_line, end_line);
 }
 
 /// Commit session buffers and widget-backed table/code edits into `tab.content`.
@@ -5729,11 +5772,15 @@ fn render_list_item_with_structural_keys(
                 .map(|c| c.text_content())
                 .collect::<Vec<_>>()
                 .join("");
-            if !text.is_empty() {
+            // Blank items (`- `) still get an empty editable block, matching
+            // `collect_navigable_blocks`, so they can be clicked and arrowed into.
+            if !text.is_empty() || crate::markdown::rendered_arrow_nav::list_item_is_blank(node) {
+                // Without a paragraph only the marker line is item text; `node.end_line`
+                // spans nested lists too, and a commit replaces the registered span.
                 Some((
-                    edit_state.add_node(text.clone(), node.start_line, node.end_line),
+                    edit_state.add_node(text.clone(), node.start_line, node.start_line),
                     node.start_line,
-                    node.end_line,
+                    node.start_line,
                 ))
             } else {
                 None
@@ -7917,11 +7964,15 @@ fn render_list_item(
                 .map(|c| c.text_content())
                 .collect::<Vec<_>>()
                 .join("");
-            if !text.is_empty() {
+            // Blank items (`- `) still get an empty editable block, matching
+            // `collect_navigable_blocks`, so they can be clicked and arrowed into.
+            if !text.is_empty() || crate::markdown::rendered_arrow_nav::list_item_is_blank(node) {
+                // Without a paragraph only the marker line is item text; `node.end_line`
+                // spans nested lists too, and a commit replaces the registered span.
                 Some((
-                    edit_state.add_node(text.clone(), node.start_line, node.end_line),
+                    edit_state.add_node(text.clone(), node.start_line, node.start_line),
                     node.start_line,
-                    node.end_line,
+                    node.start_line,
                 ))
             } else {
                 None
@@ -11817,6 +11868,75 @@ mod tests {
             seed_mutate_commit("- item", BlockRef::ListItem { line: 1, item: 0 });
         assert_eq!(seeded, "item");
         assert_eq!(committed, "- itemx");
+    }
+
+    fn view(top: f32, height: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(0.0, top), egui::vec2(800.0, height))
+    }
+
+    #[test]
+    fn arrow_nav_scroll_stays_put_when_target_visible() {
+        // Short document that fits the view (the flicker case): never scroll.
+        assert_eq!(
+            arrow_nav_scroll_offset(400.0, 420.0, view(0.0, 900.0), 700.0),
+            None
+        );
+        // Long document, target on screen.
+        assert_eq!(
+            arrow_nav_scroll_offset(1200.0, 1220.0, view(1000.0, 600.0), 5000.0),
+            None
+        );
+        // Tall block (long list) that covers the whole view: still visible, stay.
+        assert_eq!(
+            arrow_nav_scroll_offset(500.0, 3000.0, view(1000.0, 600.0), 5000.0),
+            None
+        );
+    }
+
+    #[test]
+    fn arrow_nav_scroll_brings_offscreen_target_into_range() {
+        // Below the view: its top goes near the top of the view.
+        assert_eq!(
+            arrow_nav_scroll_offset(2000.0, 2020.0, view(1000.0, 600.0), 5000.0),
+            Some(1992.0)
+        );
+        // Above the view.
+        assert_eq!(
+            arrow_nav_scroll_offset(100.0, 120.0, view(1000.0, 600.0), 5000.0),
+            Some(92.0)
+        );
+        // Near the end: clamped to the max offset, never past the content.
+        assert_eq!(
+            arrow_nav_scroll_offset(4900.0, 4920.0, view(1000.0, 600.0), 5000.0),
+            Some(4400.0)
+        );
+        // Barely peeking in at the bottom edge counts as not visible.
+        assert_eq!(
+            arrow_nav_scroll_offset(1595.0, 1615.0, view(1000.0, 600.0), 5000.0),
+            Some(1587.0)
+        );
+    }
+
+    #[test]
+    fn roundtrip_blank_list_item_keeps_marker() {
+        use crate::markdown::rendered_session::BlockRef;
+
+        // `- ` with no content: typing into it must write after the marker.
+        let (_seeded, committed) = seed_mutate_commit(
+            "- a\n\n- \n\n- b\n",
+            BlockRef::ListItem { line: 3, item: 1 },
+        );
+        assert_eq!(committed, "- a\n\n- x\n\n- b\n");
+    }
+
+    #[test]
+    fn roundtrip_blank_list_item_keeps_nested_list() {
+        use crate::markdown::rendered_session::BlockRef;
+
+        // Only the marker line is edited; the nested list below it is untouched.
+        let (_seeded, committed) =
+            seed_mutate_commit("- \n  - child\n", BlockRef::ListItem { line: 1, item: 0 });
+        assert_eq!(committed, "- x\n  - child\n");
     }
 
     /// A task item hard-wrapped over several source lines with a hanging indent
