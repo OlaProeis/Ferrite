@@ -1665,6 +1665,7 @@ dependencies = [
  "hayro",
  "image",
  "krilla",
+ "libc",
  "log",
  "mimalloc",
  "notify",

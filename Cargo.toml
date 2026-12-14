@@ -138,10 +138,12 @@ epaint = { path = "vendor/epaint" }
 # jemalloc for Unix: mature, well-tested, reduces memory usage
 [target.'cfg(windows)'.dependencies]
 mimalloc = { version = "0.1", default-features = false, optional = true }
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 tikv-jemallocator = { version = "0.6", optional = true }
+# Process-group kill for code-block runs (#210).
+libc = "0.2"
 
 # wry's Linux backend is WebKitGTK; winit does not run a GTK loop, so Ferrite
 # must `gtk::init()` before the first child WebView and pump GTK events itself.

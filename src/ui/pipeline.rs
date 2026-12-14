@@ -8,12 +8,16 @@
 #![allow(dead_code)]
 
 use crate::ui::phosphor_icons::{phosphor_rich_text, STOP, X};
+use crate::util::child_process::{
+    spawn_readers, CappedBuffer, PipeSink, ProcessTree, OUTPUT_DRAIN_GRACE,
+};
 use eframe::egui::{self, Color32, Key, RichText, ScrollArea, TextEdit, Ui};
 use rust_i18n::t;
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -188,6 +192,19 @@ impl PipelineHandle {
     }
 }
 
+/// Result for a run that produced no usable output (spawn error, cancel, timeout).
+fn failed_result(start: Instant, error: String) -> PipelineResult {
+    PipelineResult {
+        stdout: String::new(),
+        stderr: String::new(),
+        exit_code: None,
+        duration: start.elapsed(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        error: Some(error),
+    }
+}
+
 /// Execute a pipeline command in a background thread.
 ///
 /// Returns a handle for cancellation and a receiver for the result.
@@ -207,8 +224,13 @@ pub fn execute_pipeline(
         // Build the command based on platform
         #[cfg(windows)]
         let mut cmd = {
+            // Pass the command line to cmd.exe verbatim: the default argument
+            // escaping turns `"` into `\"`, which cmd does not understand, so
+            // a command such as `jq ".name"` reached jq mangled. `/S` makes cmd
+            // strip exactly the outer quotes added here.
+            use std::os::windows::process::CommandExt;
             let mut c = Command::new("cmd");
-            c.args(["/C", &command]);
+            c.raw_arg(format!("/S /C \"{}\"", command));
             c
         };
 
@@ -224,149 +246,120 @@ pub fn execute_pipeline(
             cmd.current_dir(dir);
         }
 
-        // Configure pipes
+        // Configure pipes; the command and everything it starts share one
+        // process group / Job Object so cancel and timeout end them all.
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        ProcessTree::configure(&mut cmd);
 
         // Spawn the process
         let mut child: Child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                let _ = result_tx.send(PipelineResult {
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    exit_code: None,
-                    duration: start.elapsed(),
-                    stdout_truncated: false,
-                    stderr_truncated: false,
-                    error: Some(format!("Failed to spawn process: {}", e)),
-                });
+                let _ = result_tx.send(failed_result(
+                    start,
+                    format!("Failed to spawn process: {}", e),
+                ));
                 return;
             }
         };
+        let tree = ProcessTree::attach(&child);
 
-        // Write input to stdin
+        // Feed stdin on its own thread so a command that does not read its input
+        // cannot block the cancel/timeout loop (#208). The pipe closes when the
+        // write ends, or fails once the process is gone.
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(input.as_bytes());
-            // stdin is dropped here, closing the pipe
+            thread::spawn(move || {
+                let _ = stdin.write_all(input.as_bytes());
+            });
         }
 
-        // Read output with timeout and cancellation checking
-        let timeout = Duration::from_millis(max_runtime_ms);
-        let check_interval = Duration::from_millis(100);
-        let mut stdout_buf = Vec::new();
-        let mut stderr_buf = Vec::new();
-        let mut stdout_truncated = false;
-        let mut stderr_truncated = false;
+        // Drain stdout/stderr while the command runs, so it never blocks on a
+        // full pipe; bytes past `max_output_bytes` are read and dropped.
+        let stdout_buf = Arc::new(Mutex::new(CappedBuffer::new(max_output_bytes)));
+        let stderr_buf = Arc::new(Mutex::new(CappedBuffer::new(max_output_bytes)));
+        let mut pipes: Vec<PipeSink> = Vec::new();
+        if let Some(pipe) = child.stdout.take() {
+            let buf = Arc::clone(&stdout_buf);
+            pipes.push((
+                Box::new(pipe),
+                Box::new(move |b: &[u8]| {
+                    if let Ok(mut buf) = buf.lock() {
+                        buf.push(b);
+                    }
+                }),
+            ));
+        }
+        if let Some(pipe) = child.stderr.take() {
+            let buf = Arc::clone(&stderr_buf);
+            pipes.push((
+                Box::new(pipe),
+                Box::new(move |b: &[u8]| {
+                    if let Ok(mut buf) = buf.lock() {
+                        buf.push(b);
+                    }
+                }),
+            ));
+        }
+        let readers = spawn_readers(pipes);
 
-        // We need to read stdout and stderr in a non-blocking way
-        // For simplicity, we'll wait for the process to complete with timeout
-        loop {
+        let timeout = Duration::from_millis(max_runtime_ms);
+        let check_interval = Duration::from_millis(20);
+
+        let exit_code = loop {
             // Check for cancellation
             if cancel_rx.try_recv().is_ok() {
-                let _ = child.kill();
-                let _ = result_tx.send(PipelineResult {
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    exit_code: None,
-                    duration: start.elapsed(),
-                    stdout_truncated: false,
-                    stderr_truncated: false,
-                    error: Some("Cancelled".to_string()),
-                });
+                tree.kill(&mut child);
+                readers.finish(Duration::ZERO);
+                let _ = result_tx.send(failed_result(start, "Cancelled".to_string()));
                 return;
             }
 
             // Check for timeout
             if start.elapsed() > timeout {
-                let _ = child.kill();
-                let _ = result_tx.send(PipelineResult {
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    exit_code: None,
-                    duration: start.elapsed(),
-                    stdout_truncated: false,
-                    stderr_truncated: false,
-                    error: Some(format!("Process timed out after {}ms", max_runtime_ms)),
-                });
+                tree.kill(&mut child);
+                readers.finish(Duration::ZERO);
+                let _ = result_tx.send(failed_result(
+                    start,
+                    format!("Process timed out after {}ms", max_runtime_ms),
+                ));
                 return;
             }
 
             // Check if process has exited
             match child.try_wait() {
-                Ok(Some(_status)) => {
-                    // Process has exited, read remaining output
-                    break;
-                }
-                Ok(None) => {
-                    // Process still running, wait a bit
-                    thread::sleep(check_interval);
-                }
+                Ok(Some(status)) => break status.code(),
+                Ok(None) => thread::sleep(check_interval),
                 Err(e) => {
-                    let _ = result_tx.send(PipelineResult {
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        exit_code: None,
-                        duration: start.elapsed(),
-                        stdout_truncated: false,
-                        stderr_truncated: false,
-                        error: Some(format!("Error waiting for process: {}", e)),
-                    });
+                    tree.kill(&mut child);
+                    readers.finish(Duration::ZERO);
+                    let _ = result_tx.send(failed_result(
+                        start,
+                        format!("Error waiting for process: {}", e),
+                    ));
                     return;
                 }
             }
-        }
-
-        // Read stdout
-        if let Some(mut stdout) = child.stdout.take() {
-            let mut buf = vec![0u8; max_output_bytes + 1];
-            match stdout.read(&mut buf) {
-                Ok(n) => {
-                    if n > max_output_bytes {
-                        stdout_truncated = true;
-                        stdout_buf = buf[..max_output_bytes].to_vec();
-                    } else {
-                        stdout_buf = buf[..n].to_vec();
-                    }
-                }
-                Err(e) => {
-                    log::warn!("Failed to read stdout: {}", e);
-                }
-            }
-        }
-
-        // Read stderr
-        if let Some(mut stderr) = child.stderr.take() {
-            let mut buf = vec![0u8; max_output_bytes + 1];
-            match stderr.read(&mut buf) {
-                Ok(n) => {
-                    if n > max_output_bytes {
-                        stderr_truncated = true;
-                        stderr_buf = buf[..max_output_bytes].to_vec();
-                    } else {
-                        stderr_buf = buf[..n].to_vec();
-                    }
-                }
-                Err(e) => {
-                    log::warn!("Failed to read stderr: {}", e);
-                }
-            }
-        }
-
-        // Get exit status
-        let exit_code = match child.wait() {
-            Ok(status) => status.code(),
-            Err(_) => None,
         };
 
+        // Collect what is still in the pipes; a background process that kept
+        // them open does not hold the result past the grace period.
+        readers.finish(OUTPUT_DRAIN_GRACE);
+        let take = |buf: &Arc<Mutex<CappedBuffer>>| {
+            buf.lock()
+                .map(|mut b| std::mem::take(&mut *b))
+                .unwrap_or_default()
+        };
+        let (stdout_buf, stderr_buf) = (take(&stdout_buf), take(&stderr_buf));
+
         let _ = result_tx.send(PipelineResult {
-            stdout: String::from_utf8_lossy(&stdout_buf).to_string(),
-            stderr: String::from_utf8_lossy(&stderr_buf).to_string(),
+            stdout: String::from_utf8_lossy(stdout_buf.bytes()).to_string(),
+            stderr: String::from_utf8_lossy(stderr_buf.bytes()).to_string(),
             exit_code,
             duration: start.elapsed(),
-            stdout_truncated,
-            stderr_truncated,
+            stdout_truncated: stdout_buf.truncated(),
+            stderr_truncated: stderr_buf.truncated(),
             error: None,
         });
     });
@@ -1082,5 +1075,106 @@ mod tests {
         assert!(state.stderr.is_empty());
         assert_eq!(state.status, PipelineStatus::Idle);
         assert!(!state.panel_visible);
+    }
+
+    // ── #208: execution regression tests (real processes) ──────────────────
+
+    #[cfg(windows)]
+    fn print_bytes_command(n: usize) -> String {
+        format!("powershell -NoProfile -Command \"[Console]::Out.Write('x' * {n})\"")
+    }
+
+    #[cfg(not(windows))]
+    fn print_bytes_command(n: usize) -> String {
+        format!("head -c {n} /dev/zero | tr '\\0' x")
+    }
+
+    #[cfg(windows)]
+    const SLOW_IGNORES_STDIN: &str = "ping -n 30 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    const SLOW_IGNORES_STDIN: &str = "sleep 30";
+
+    fn run(command: String, input: String, max_out: usize, max_ms: u64) -> PipelineResult {
+        let (_handle, rx) = execute_pipeline(command, input, None, max_out, max_ms);
+        rx.recv_timeout(Duration::from_secs(60))
+            .expect("pipeline produced no result")
+    }
+
+    #[test]
+    fn test_pipeline_keeps_double_quotes_in_command() {
+        let result = run(
+            "echo \"a b\"".to_string(),
+            String::new(),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            20_000,
+        );
+        assert_eq!(result.error, None);
+        let expected = if cfg!(windows) { "\"a b\"" } else { "a b" };
+        assert_eq!(result.stdout.trim_end(), expected);
+    }
+
+    #[test]
+    fn test_pipeline_output_larger_than_pipe_buffer_completes() {
+        // 256 KiB is under the 1 MiB cap but over a pipe's capacity.
+        let start = Instant::now();
+        let result = run(
+            print_bytes_command(262_144),
+            String::new(),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            20_000,
+        );
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.stdout.trim_end().len(),
+            262_144,
+            "{:?} {:?}",
+            &result.stdout[..result.stdout.len().min(200)],
+            result.stderr
+        );
+        assert!(!result.stdout_truncated);
+        assert!(start.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn test_pipeline_truncates_but_still_completes() {
+        let result = run(print_bytes_command(300_000), String::new(), 1000, 20_000);
+        assert_eq!(result.error, None);
+        assert_eq!(result.stdout.len(), 1000);
+        assert!(result.stdout_truncated);
+    }
+
+    #[test]
+    fn test_pipeline_timeout_fires_when_stdin_is_not_read() {
+        // Far more input than a pipe buffers, to a command that never reads it.
+        let input = "x".repeat(8 * 1024 * 1024);
+        let start = Instant::now();
+        let result = run(
+            SLOW_IGNORES_STDIN.to_string(),
+            input,
+            DEFAULT_MAX_OUTPUT_BYTES,
+            1000,
+        );
+        assert!(result
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("timed out")));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_pipeline_cancel_is_prompt() {
+        let (handle, rx) = execute_pipeline(
+            SLOW_IGNORES_STDIN.to_string(),
+            String::new(),
+            None,
+            DEFAULT_MAX_OUTPUT_BYTES,
+            60_000,
+        );
+        thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        handle.cancel();
+        let result = rx.recv_timeout(Duration::from_secs(10)).expect("no result");
+        assert_eq!(result.error.as_deref(), Some("Cancelled"));
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

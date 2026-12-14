@@ -15,7 +15,7 @@
 //! [`crate::markdown::ansi_render`] so the inline panel does not duplicate
 //! terminal emulation.
 
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use crate::ui::phosphor_icons::{CHECK, X};
+use crate::util::child_process::{spawn_readers, PipeSink, ProcessTree, OUTPUT_DRAIN_GRACE};
 use eframe::egui;
 
 /// [`crate::markdown::MarkdownEditor`] stores the current snapshot at this id for
@@ -273,13 +274,23 @@ impl RunStatus {
     }
 }
 
+/// Output kept per stream for one run. The command keeps running and its pipes
+/// keep draining past this; later bytes are dropped and the panel says so.
+pub const MAX_RUN_OUTPUT_BYTES: usize = 1024 * 1024;
+
 /// Live mutable state for a single run, shared between worker thread and UI.
 pub struct RunState {
     pub status: RunStatus,
-    /// Raw stdout bytes received so far. Parsed for ANSI in the UI layer.
-    pub stdout: Vec<u8>,
-    /// Raw stderr bytes received so far. Parsed for ANSI in the UI layer.
-    pub stderr: Vec<u8>,
+    /// Raw stdout bytes received so far (at most [`MAX_RUN_OUTPUT_BYTES`]).
+    /// Parsed for ANSI in the UI layer. Behind an `Arc` so the per-frame UI
+    /// snapshot shares the buffer instead of copying it (#209).
+    pub stdout: Arc<Vec<u8>>,
+    /// Raw stderr bytes received so far (at most [`MAX_RUN_OUTPUT_BYTES`]).
+    pub stderr: Arc<Vec<u8>>,
+    /// True once stdout exceeded [`MAX_RUN_OUTPUT_BYTES`] and later bytes were dropped.
+    pub stdout_truncated: bool,
+    /// True once stderr exceeded [`MAX_RUN_OUTPUT_BYTES`] and later bytes were dropped.
+    pub stderr_truncated: bool,
     pub started_at: Instant,
     pub finished_at: Option<Instant>,
     /// Configured timeout for this run; surfaced to the UI to format
@@ -295,8 +306,10 @@ impl RunState {
     fn new(timeout_secs: u32) -> Self {
         Self {
             status: RunStatus::Running,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
+            stdout: Arc::new(Vec::new()),
+            stderr: Arc::new(Vec::new()),
+            stdout_truncated: false,
+            stderr_truncated: false,
             started_at: Instant::now(),
             finished_at: None,
             timeout_secs,
@@ -646,6 +659,7 @@ fn configure_shell_command(dispatch: &ShellDispatch, script: &Path, cwd: &Path) 
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     suppress_console_window(&mut cmd);
+    ProcessTree::configure(&mut cmd);
     cmd
 }
 
@@ -725,6 +739,7 @@ fn run_python(
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         suppress_console_window(&mut cmd);
+        ProcessTree::configure(&mut cmd);
 
         match cmd.spawn() {
             Ok(child) => return wait_child(child, timeout, handle),
@@ -750,82 +765,85 @@ fn wait_child(
     timeout: Duration,
     handle: Option<&RunHandle>,
 ) -> Result<i32, RunError> {
-    // Spawn dedicated reader threads so blocking `read()` on the piped streams
-    // never starves the main loop's `try_wait` / timeout check. Each thread
-    // owns its pipe and pushes bytes into the shared `RunState`.
-    let stdout_thread = child.stdout.take().map(|pipe| {
+    // Everything the script starts joins one process group / Job Object, so
+    // Stop and the timeout end the whole tree, not just the direct child (#210).
+    let tree = ProcessTree::attach(&child);
+
+    // Dedicated reader threads keep the pipes drained (so the child never
+    // blocks on a full pipe) and never starve the `try_wait` / timeout loop.
+    let mut pipes: Vec<PipeSink> = Vec::new();
+    if let Some(pipe) = child.stdout.take() {
         let h = handle.cloned();
-        thread::spawn(move || drain_pipe(pipe, h.as_ref(), false))
-    });
-    let stderr_thread = child.stderr.take().map(|pipe| {
+        pipes.push((
+            Box::new(pipe),
+            Box::new(move |b: &[u8]| push_chunk(h.as_ref(), b, false)),
+        ));
+    }
+    if let Some(pipe) = child.stderr.take() {
         let h = handle.cloned();
-        thread::spawn(move || drain_pipe(pipe, h.as_ref(), true))
-    });
+        pipes.push((
+            Box::new(pipe),
+            Box::new(move |b: &[u8]| push_chunk(h.as_ref(), b, true)),
+        ));
+    }
+    let readers = spawn_readers(pipes);
 
     // Take a cheap clone of the cancel flag so the polling loop can observe
-    // user-initiated stop requests without locking the outer mutex on every
-    // tick. Reader threads are joined (blocking on `read` returning 0) only
-    // after the child is reaped, which closes their pipes.
+    // user-initiated stop requests without locking the outer mutex on every tick.
     let cancel_flag: Option<Arc<AtomicBool>> =
         handle.and_then(|h| h.lock().ok().map(|state| Arc::clone(&state.cancel)));
 
     let start = Instant::now();
-    let join_readers = move || {
-        if let Some(t) = stdout_thread {
-            let _ = t.join();
-        }
-        if let Some(t) = stderr_thread {
-            let _ = t.join();
-        }
-    };
-
     loop {
         if cancel_flag
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Relaxed))
         {
-            let _ = child.kill();
-            let _ = child.wait();
-            join_readers();
+            tree.kill(&mut child);
+            readers.finish(OUTPUT_DRAIN_GRACE);
             return Err(RunError::Cancelled);
         }
 
         if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            join_readers();
+            tree.kill(&mut child);
+            readers.finish(OUTPUT_DRAIN_GRACE);
             return Err(RunError::TimedOut);
         }
 
         match child.try_wait() {
             Ok(Some(status)) => {
-                join_readers();
+                // A background process the script started may still hold the
+                // pipes; report the exit after a short grace instead of waiting
+                // for it, and leave it running as a shell would.
+                readers.finish(OUTPUT_DRAIN_GRACE);
                 return Ok(status.code().unwrap_or(-1));
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(RunError::Io(e.to_string())),
+            Err(e) => {
+                tree.kill(&mut child);
+                readers.finish(OUTPUT_DRAIN_GRACE);
+                return Err(RunError::Io(e.to_string()));
+            }
         }
     }
 }
 
-fn drain_pipe<R: Read>(mut pipe: R, handle: Option<&RunHandle>, is_stderr: bool) {
-    let mut buf = [0u8; 4096];
-    loop {
-        match pipe.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => push_chunk(handle, &buf[..n], is_stderr),
-            Err(_) => break,
-        }
-    }
-}
-
+/// Append to the run's buffer, keeping at most [`MAX_RUN_OUTPUT_BYTES`] (#209).
 fn push_chunk(handle: Option<&RunHandle>, bytes: &[u8], is_stderr: bool) {
     let Some(h) = handle else { return };
     if let Ok(mut state) = h.lock() {
-        if is_stderr {
-            state.stderr.extend_from_slice(bytes);
+        let state = &mut *state;
+        let (buf, truncated) = if is_stderr {
+            (&mut state.stderr, &mut state.stderr_truncated)
         } else {
-            state.stdout.extend_from_slice(bytes);
+            (&mut state.stdout, &mut state.stdout_truncated)
+        };
+        let room = MAX_RUN_OUTPUT_BYTES.saturating_sub(buf.len());
+        if bytes.len() > room {
+            *truncated = true;
+        }
+        if room > 0 {
+            Arc::make_mut(buf).extend_from_slice(&bytes[..bytes.len().min(room)]);
         }
     }
 }
@@ -1072,5 +1090,96 @@ mod tests {
     fn format_run_output_plain_stderr_only() {
         let plain = format_run_output_plain(b"", b"oops");
         assert_eq!(plain, "── stderr ──\noops");
+    }
+
+    #[test]
+    fn push_chunk_caps_retained_output_and_flags_truncation() {
+        // #209: retention is bounded no matter how much the command prints.
+        let handle: RunHandle = Arc::new(Mutex::new(RunState::new(30)));
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..(MAX_RUN_OUTPUT_BYTES / chunk.len() + 8) {
+            push_chunk(Some(&handle), &chunk, false);
+        }
+        push_chunk(Some(&handle), b"err", true);
+        let state = handle.lock().unwrap();
+        assert_eq!(state.stdout.len(), MAX_RUN_OUTPUT_BYTES);
+        assert!(state.stdout_truncated);
+        assert_eq!(state.stderr.as_slice(), b"err");
+        assert!(!state.stderr_truncated);
+    }
+
+    // #210: a descendant holding the output pipes must not delay the result.
+    #[cfg(windows)]
+    const DESCENDANT_FENCE: &str = "cmd";
+    #[cfg(windows)]
+    const DESCENDANT_HOLDS_PIPES: &str = "@ping -n 30 127.0.0.1\r\n";
+    #[cfg(windows)]
+    const BACKGROUND_DESCENDANT_THEN_EXIT: &str =
+        "@start /b ping -n 30 127.0.0.1\r\n@echo done\r\n";
+
+    #[cfg(unix)]
+    const DESCENDANT_FENCE: &str = "sh";
+    #[cfg(unix)]
+    const DESCENDANT_HOLDS_PIPES: &str = "sleep 30\n";
+    #[cfg(unix)]
+    const BACKGROUND_DESCENDANT_THEN_EXIT: &str = "sleep 30 &\necho done\n";
+
+    #[test]
+    fn timeout_is_prompt_when_descendant_holds_pipes() {
+        let start = Instant::now();
+        let res = run_snippet(
+            DESCENDANT_HOLDS_PIPES,
+            DESCENDANT_FENCE,
+            None,
+            Duration::from_secs(1),
+        );
+        assert_eq!(res, Err("Process timed out.".into()));
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn exit_is_reported_while_background_descendant_runs() {
+        let start = Instant::now();
+        let res = run_snippet(
+            BACKGROUND_DESCENDANT_THEN_EXIT,
+            DESCENDANT_FENCE,
+            None,
+            Duration::from_secs(25),
+        );
+        assert!(
+            res.as_deref().is_ok_and(|out| out.contains("done")),
+            "{res:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn stop_is_prompt_when_descendant_holds_pipes() {
+        let handle = spawn_run(
+            DESCENDANT_HOLDS_PIPES.to_string(),
+            DESCENDANT_FENCE.to_string(),
+            None,
+            Duration::from_secs(60),
+            egui::Context::default(),
+        );
+        thread::sleep(Duration::from_millis(500));
+        let start = Instant::now();
+        cancel(&handle);
+        while handle.lock().unwrap().status.is_running() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "Stop did not finish"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(handle.lock().unwrap().status, RunStatus::Cancelled);
     }
 }
