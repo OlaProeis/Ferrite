@@ -308,6 +308,75 @@ pub(crate) fn viewport_for_tab(
         .unwrap_or(egui::ViewportId::ROOT)
 }
 
+/// Keep the AccessKit tree's focus inside its node list (every pass, every viewport).
+///
+/// Ferrite often focuses a widget id one frame before that widget is drawn (table cell
+/// display → TextEdit, block edit exit → display sense, ...). egui keeps such a
+/// "recently gained" focus for a frame by design, but egui 0.34 still sends it as the
+/// AccessKit tree's focus although no node with that id exists. With an accessibility
+/// client active (Narrator, screen readers, UI Automation tools) accesskit_consumer then
+/// panics: "Focused ID … is not in the node list". Giving the focused id a placeholder
+/// node keeps the tree valid; the real widget fills the same node when it is drawn.
+/// No-op when AccessKit is inactive.
+pub(crate) fn install_accesskit_focus_guard(ctx: &egui::Context) {
+    ctx.on_end_pass(
+        "ferrite_accesskit_focus_guard",
+        std::sync::Arc::new(|ui: &mut egui::Ui| {
+            let ctx = ui.ctx();
+            if let Some(focused) = ctx.memory(|m| m.focused()) {
+                let _ = ctx.accesskit_node_builder(focused, |_| ());
+            }
+        }),
+    );
+}
+
+#[cfg(test)]
+mod accesskit_focus_guard_tests {
+    use super::install_accesskit_focus_guard;
+
+    /// One pass that focuses an id no widget uses this frame (Ferrite's
+    /// "focus now, draw next frame" pattern). Returns (focus, node ids) of the tree update.
+    fn focus_undrawn_id(guard: bool) -> (egui::accesskit::NodeId, Vec<egui::accesskit::NodeId>) {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        if guard {
+            install_accesskit_focus_guard(&ctx);
+        }
+        let undrawn = egui::Id::new("cell_drawn_next_frame");
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("visible");
+            ui.memory_mut(|m| m.request_focus(undrawn));
+        });
+        let update = output
+            .platform_output
+            .accesskit_update
+            .expect("accesskit enabled");
+        (
+            update.focus,
+            update.nodes.iter().map(|(id, _)| *id).collect(),
+        )
+    }
+
+    #[test]
+    fn unguarded_egui_reports_focus_missing_from_tree() {
+        // Documents the upstream behavior the guard exists for.
+        let (focus, nodes) = focus_undrawn_id(false);
+        assert!(
+            !nodes.contains(&focus),
+            "egui fixed it; guard may be removable"
+        );
+    }
+
+    #[test]
+    fn guard_keeps_focused_node_in_tree() {
+        let (focus, nodes) = focus_undrawn_id(true);
+        assert!(
+            nodes.contains(&focus),
+            "focused node must be in the node list"
+        );
+    }
+}
+
 impl FerriteApp {
     pub(crate) fn push_video_occluder_rect(&mut self, rect: egui::Rect) {
         // Occluder rects are only meaningful in the primary window, where the
@@ -348,6 +417,8 @@ impl FerriteApp {
         // CJK fonts will be loaded on-demand when CJK text is detected
         fonts::setup_fonts_lazy(&cc.egui_ctx);
         crate::log_memory("After fonts setup");
+
+        install_accesskit_focus_guard(&cc.egui_ctx);
 
         // Set snappy/instant animations (default is ~83ms, we want instant)
         let mut style = (*cc.egui_ctx.global_style()).clone();
