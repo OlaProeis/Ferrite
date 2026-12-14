@@ -65,28 +65,35 @@ impl Default for UpdateState {
 // Version Comparison
 // ============================================================================
 
-/// Parse a version string like "v0.2.6" or "0.2.6-hotfix.1" into (major, minor, patch).
-fn parse_version(version: &str) -> Option<(u32, u32, u32)> {
+/// Parse a version string like "v0.2.6", "v0.2.6.1" or "0.2.6-hotfix.1" into its
+/// numeric components (at least major, minor and patch).
+///
+/// Every numeric component is kept: hotfix tags such as `v0.2.6.1` have a fourth
+/// one, which used to be dropped so the hotfix compared equal to `0.2.6` (#212).
+fn parse_version(version: &str) -> Option<Vec<u32>> {
     let v = version.strip_prefix('v').unwrap_or(version);
     // Take only the numeric part before any pre-release suffix
     let numeric = v.split('-').next()?;
-    let parts: Vec<&str> = numeric.split('.').collect();
-    if parts.len() >= 3 {
-        Some((
-            parts[0].parse().ok()?,
-            parts[1].parse().ok()?,
-            parts[2].parse().ok()?,
-        ))
-    } else {
-        None
-    }
+    let parts = numeric
+        .split('.')
+        .map(|part| part.parse().ok())
+        .collect::<Option<Vec<u32>>>()?;
+    (parts.len() >= 3).then_some(parts)
 }
 
 /// Check if `latest` version is newer than `current` version.
+///
+/// Components are compared left to right; a missing component counts as 0, so
+/// `0.3.1.1` is newer than `0.3.1` and `0.3.1.0` equals it.
 pub fn is_newer(latest: &str, current: &str) -> bool {
     match (parse_version(latest), parse_version(current)) {
-        (Some((l_maj, l_min, l_patch)), Some((c_maj, c_min, c_patch))) => {
-            (l_maj, l_min, l_patch) > (c_maj, c_min, c_patch)
+        (Some(latest), Some(current)) => {
+            let len = latest.len().max(current.len());
+            let at = |v: &[u32], i: usize| v.get(i).copied().unwrap_or(0);
+            (0..len)
+                .map(|i| at(&latest, i).cmp(&at(&current, i)))
+                .find(|ord| ord.is_ne())
+                .is_some_and(|ord| ord.is_gt())
         }
         _ => false,
     }
@@ -181,15 +188,29 @@ mod tests {
 
     #[test]
     fn test_parse_version_basic() {
-        assert_eq!(parse_version("0.2.6"), Some((0, 2, 6)));
-        assert_eq!(parse_version("v0.2.6"), Some((0, 2, 6)));
-        assert_eq!(parse_version("1.0.0"), Some((1, 0, 0)));
+        assert_eq!(parse_version("0.2.6"), Some(vec![0, 2, 6]));
+        assert_eq!(parse_version("v0.2.6"), Some(vec![0, 2, 6]));
+        assert_eq!(parse_version("1.0.0"), Some(vec![1, 0, 0]));
+        assert_eq!(parse_version("v0.2.6.1"), Some(vec![0, 2, 6, 1]));
     }
 
     #[test]
     fn test_parse_version_with_prerelease() {
-        assert_eq!(parse_version("0.2.6-hotfix.1"), Some((0, 2, 6)));
-        assert_eq!(parse_version("v1.0.0-beta.2"), Some((1, 0, 0)));
+        assert_eq!(parse_version("0.2.6-hotfix.1"), Some(vec![0, 2, 6]));
+        assert_eq!(parse_version("v1.0.0-beta.2"), Some(vec![1, 0, 0]));
+    }
+
+    #[test]
+    fn test_is_newer_compares_fourth_component() {
+        // #212: hotfix tags with a fourth component.
+        assert!(is_newer("v0.3.1.1", "0.3.1"));
+        assert!(is_newer("v0.2.6.1", "0.2.6"));
+        assert!(is_newer("v0.2.6.2", "0.2.6.1"));
+        assert!(!is_newer("v0.3.1", "0.3.1.1"));
+        assert!(!is_newer("v0.3.1.0", "0.3.1"));
+        assert!(!is_newer("v0.3.1", "0.3.1.0"));
+        assert!(is_newer("v0.3.2", "0.3.1.9"));
+        assert!(!is_newer("v0.3.1.9", "0.3.2"));
     }
 
     #[test]
