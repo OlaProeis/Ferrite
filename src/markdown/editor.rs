@@ -997,22 +997,46 @@ fn arrow_nav_scroll_offset(
 /// How much of a block must show for arrow navigation to leave the scroll alone.
 const ARROW_NAV_MIN_VISIBLE_PX: f32 = 24.0;
 
-fn arrow_nav_reveal_key() -> egui::Id {
-    egui::Id::new("ferrite_rendered_arrow_nav_reveal")
+/// Pending reveal of the last arrow move's target, scoped to one rendered editor
+/// (`nav_scroll_id` derives from the per-tab editor id), so a tab switch on the
+/// next pass cannot make another document consume it.
+fn arrow_nav_reveal_key(nav_scroll_id: egui::Id) -> egui::Id {
+    nav_scroll_id.with("arrow_nav_reveal")
 }
 
 /// Passes after an arrow move during which its target may still be revealed.
 const ARROW_NAV_REVEAL_PASSES: u64 = 5;
 
-/// Scroll the block activated by the last arrow move into view, once it is drawn.
+/// A pending arrow-move reveal: the target's editor id, the pass of the move, and
+/// whether the move went down (caret on the first row) or up (caret on the last).
+type ArrowNavReveal = (egui::Id, u64, bool);
+
+/// The part of the target's editor that holds the caret after an arrow move: its
+/// first row after ArrowDown, its last row after ArrowUp (one row is about
+/// [`ARROW_NAV_MIN_VISIBLE_PX`] tall). Revealing the whole editor would do nothing
+/// for a block taller than the viewport that already spans both of its edges.
+fn arrow_nav_reveal_rect(editor_rect: egui::Rect, moved_down: bool) -> egui::Rect {
+    let h = editor_rect.height().min(ARROW_NAV_MIN_VISIBLE_PX);
+    if moved_down {
+        egui::Rect::from_min_size(editor_rect.min, egui::vec2(editor_rect.width(), h))
+    } else {
+        egui::Rect::from_min_max(
+            egui::pos2(editor_rect.min.x, editor_rect.max.y - h),
+            editor_rect.max,
+        )
+    }
+}
+
+/// Scroll the caret row of the block activated by the last arrow move into view,
+/// once its editor is drawn.
 ///
 /// Uses the widget's real rect, so a list item deep inside a long list is shown
 /// even when its list is already partly visible. `scroll_to_rect` with no align
 /// moves only as far as needed and not at all when the rect is visible, so this
 /// never makes the view jump (#224).
 fn reveal_arrow_nav_target(ui: &mut Ui, nav_scroll_id: egui::Id) {
-    let Some((id, set_at)) =
-        ui.memory(|m| m.data.get_temp::<(egui::Id, u64)>(arrow_nav_reveal_key()))
+    let key = arrow_nav_reveal_key(nav_scroll_id);
+    let Some((id, set_at, moved_down)) = ui.memory(|m| m.data.get_temp::<ArrowNavReveal>(key))
     else {
         return;
     };
@@ -1026,10 +1050,10 @@ fn reveal_arrow_nav_target(ui: &mut Ui, nav_scroll_id: egui::Id) {
     }
     let rect = ui.ctx().read_response(id).map(|r| r.rect);
     if rect.is_some() || pass > set_at + ARROW_NAV_REVEAL_PASSES {
-        ui.memory_mut(|m| m.data.remove::<(egui::Id, u64)>(arrow_nav_reveal_key()));
+        ui.memory_mut(|m| m.data.remove::<ArrowNavReveal>(key));
     }
     if let Some(rect) = rect {
-        ui.scroll_to_rect(rect, None);
+        ui.scroll_to_rect(arrow_nav_reveal_rect(rect, moved_down), None);
     }
 }
 
@@ -1175,11 +1199,14 @@ fn apply_pending_arrow_navigation(
     // The culling bounds above are per top-level block: for an item of a long
     // list they span the whole list, so the item itself may still be off-screen.
     // Once its editor is drawn, `reveal_arrow_nav_target` scrolls it into view.
-    let pass = ui.ctx().cumulative_pass_nr();
-    let target_id = target.widget_id(ui);
+    let reveal: ArrowNavReveal = (
+        target.widget_id(ui),
+        ui.ctx().cumulative_pass_nr(),
+        matches!(dir, ArrowNavDir::Down),
+    );
     ui.memory_mut(|m| {
         m.data
-            .insert_temp(arrow_nav_reveal_key(), (target_id, pass));
+            .insert_temp(arrow_nav_reveal_key(nav_scroll_id), reveal);
     });
 
     seed_session_block_text(session, target, source, edit_state);
@@ -9700,14 +9727,11 @@ fn match_list_marker(line: &str) -> Option<(usize, &str)> {
     if let Some(found) = try_marker("- [ ] ") {
         return Some(found);
     }
-    if let Some(found) = try_marker("- ") {
-        return Some(found);
-    }
-    if let Some(found) = try_marker("* ") {
-        return Some(found);
-    }
-    if let Some(found) = try_marker("+ ") {
-        return Some(found);
+    // A tab separates the marker from the content too (`-\t`), and stays in the prefix.
+    for marker in ["- ", "* ", "+ ", "-\t", "*\t", "+\t"] {
+        if let Some(found) = try_marker(marker) {
+            return Some(found);
+        }
     }
 
     let chars: Vec<char> = trimmed.chars().collect();
@@ -9719,7 +9743,7 @@ fn match_list_marker(line: &str) -> Option<(usize, &str)> {
         && i < chars.len()
         && (chars[i] == '.' || chars[i] == ')')
         && i + 1 < chars.len()
-        && chars[i + 1] == ' '
+        && (chars[i + 1] == ' ' || chars[i + 1] == '\t')
     {
         let marker_bytes: usize = trimmed.chars().take(i + 2).map(|c| c.len_utf8()).sum();
         let prefix_len = indent_len + marker_bytes;
@@ -11967,6 +11991,27 @@ mod tests {
     }
 
     #[test]
+    fn arrow_nav_reveal_rect_is_the_caret_row() {
+        // A paragraph taller than the viewport: reveal the row holding the caret,
+        // not the whole editor (which already spans the viewport and would not scroll).
+        let editor = egui::Rect::from_min_max(egui::pos2(0.0, 100.0), egui::pos2(500.0, 3000.0));
+        let down = arrow_nav_reveal_rect(editor, true);
+        assert_eq!(
+            (down.top(), down.bottom()),
+            (100.0, 100.0 + ARROW_NAV_MIN_VISIBLE_PX)
+        );
+        let up = arrow_nav_reveal_rect(editor, false);
+        assert_eq!(
+            (up.top(), up.bottom()),
+            (3000.0 - ARROW_NAV_MIN_VISIBLE_PX, 3000.0)
+        );
+        // A one-row editor is revealed whole.
+        let small = egui::Rect::from_min_max(egui::pos2(0.0, 10.0), egui::pos2(500.0, 20.0));
+        assert_eq!(arrow_nav_reveal_rect(small, true), small);
+        assert_eq!(arrow_nav_reveal_rect(small, false), small);
+    }
+
+    #[test]
     fn arrow_nav_scroll_brings_offscreen_target_into_range() {
         // Below the view: its top goes near the top of the view.
         assert_eq!(
@@ -12030,6 +12075,13 @@ mod tests {
                 "1. x\n2. b\n",
             ),
             ("  -\n", BlockRef::ListItem { line: 1, item: 0 }, "  - x\n"),
+            // A tab after the marker is a separator and is kept.
+            (
+                "-\t\n- next\n",
+                BlockRef::ListItem { line: 1, item: 0 },
+                "-\tx\n- next\n",
+            ),
+            ("1.\t\n", BlockRef::ListItem { line: 1, item: 0 }, "1.\tx\n"),
         ] {
             let (seeded, committed) = seed_mutate_commit(src, block);
             assert_eq!(seeded, "", "seed for {src:?}");
