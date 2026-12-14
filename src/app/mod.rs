@@ -318,6 +318,10 @@ pub(crate) fn viewport_for_tab(
 /// panics: "Focused ID … is not in the node list". Giving the focused id a placeholder
 /// node keeps the tree valid; the real widget fills the same node when it is drawn.
 /// No-op when AccessKit is inactive.
+///
+/// Fixed upstream in egui 0.37 (emilk/egui#8621, "Hide invisible widgets from
+/// accessibility"): remove this guard after upgrading. The test
+/// `unguarded_egui_reports_focus_missing_from_tree` fails once that happens.
 pub(crate) fn install_accesskit_focus_guard(ctx: &egui::Context) {
     ctx.on_end_pass(
         "ferrite_accesskit_focus_guard",
@@ -363,7 +367,7 @@ mod accesskit_focus_guard_tests {
         let (focus, nodes) = focus_undrawn_id(false);
         assert!(
             !nodes.contains(&focus),
-            "egui fixed it; guard may be removable"
+            "egui fixed it (egui >= 0.37, emilk/egui#8621); remove install_accesskit_focus_guard"
         );
     }
 
