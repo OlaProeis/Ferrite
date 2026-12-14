@@ -168,6 +168,11 @@ pub(crate) fn list_item_is_blank(item: &MarkdownNode) -> bool {
             c.node_type,
             MarkdownNodeType::List { .. } | MarkdownNodeType::TaskItem { .. }
         )
+    }) && !item.children.iter().any(|c| {
+        // `- - child`: the item only wraps a list that starts on its own marker
+        // line. That list's first item owns the line; registering the wrapper
+        // too would duplicate the line's `BlockRef` and widget ids.
+        matches!(c.node_type, MarkdownNodeType::List { .. }) && c.start_line == item.start_line
     })
 }
 
@@ -433,6 +438,24 @@ mod tests {
             .map(|b| block_nav_line(*b))
             .collect();
         assert_eq!(lines, vec![1, 3, 5, 7], "blank bullets must be reachable");
+    }
+
+    #[test]
+    fn collect_same_line_nested_list_wrapper_is_not_a_target() {
+        // `- - child`: the outer item only wraps a list that starts on its own
+        // marker line. Registering it too would duplicate `ListItem { line: 1 }`.
+        let doc = parse_markdown("- - child\n\nAfter\n").unwrap();
+        let blocks = collect_navigable_blocks(&doc.root);
+        let lines: Vec<usize> = blocks.iter().map(|b| block_nav_line(*b)).collect();
+        assert_eq!(lines, vec![1, 3], "{blocks:?}");
+
+        // A blank marker line with the nested list below stays editable.
+        let doc = parse_markdown("- \n  - child\n").unwrap();
+        let lines: Vec<usize> = collect_navigable_blocks(&doc.root)
+            .iter()
+            .map(|b| block_nav_line(*b))
+            .collect();
+        assert_eq!(lines, vec![1, 2]);
     }
 
     #[test]
