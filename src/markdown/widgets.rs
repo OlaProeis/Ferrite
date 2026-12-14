@@ -3027,6 +3027,27 @@ impl<'a> EditableTable<'a> {
         // Track which cell to request focus on
         let pending_focus = edit_state.pending_focus.take();
 
+        // Hand focus (and the caret) to the pending cell before any cell runs this
+        // frame. Then the cell that had focus (e.g. before Tab) does not process this
+        // frame's input as well, and the target treats Enter/Tab as navigation on its
+        // first frame. The click frame only set `pending_focus`, while the target was
+        // still in display mode; it is drawn in edit mode this frame (`wants_focus`),
+        // so its AccessKit node exists.
+        if let Some((row, col)) = pending_focus.filter(|_| !read_only) {
+            let cell_id = table_id.with("cell").with(row).with(col);
+            ui.memory_mut(|m| m.request_focus(cell_id));
+            if let Some(pos) = edit_state.pending_cursor_char.take() {
+                let mut state =
+                    egui::text_edit::TextEditState::load(ui.ctx(), cell_id).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(pos),
+                    )));
+                state.store(ui.ctx(), cell_id);
+            }
+        }
+
         // Determine dark mode for styling
         let is_dark = colors.text.r() > 128;
 
@@ -3339,30 +3360,6 @@ impl<'a> EditableTable<'a> {
                                                             ui_inner
                                                                 .fonts_mut(|f| f.layout_job(job))
                                                         };
-
-                                                    // Take the deferred focus (and caret) before the
-                                                    // TextEdit runs, so keys typed on this frame
-                                                    // already reach the cell. The click frame only
-                                                    // set `pending_focus`, while the cell was not drawn.
-                                                    if wants_focus {
-                                                        ui.memory_mut(|m| m.request_focus(cell_id));
-                                                        if let Some(pos) =
-                                                            edit_state.pending_cursor_char.take()
-                                                        {
-                                                            let mut state =
-                                                                egui::text_edit::TextEditState::load(
-                                                                    ui.ctx(),
-                                                                    cell_id,
-                                                                )
-                                                                .unwrap_or_default();
-                                                            state.cursor.set_char_range(Some(
-                                                                egui::text::CCursorRange::one(
-                                                                    egui::text::CCursor::new(pos),
-                                                                ),
-                                                            ));
-                                                            state.store(ui.ctx(), cell_id);
-                                                        }
-                                                    }
 
                                                     let output =
                                                         TextEdit::multiline(&mut cell.text)
@@ -8450,6 +8447,92 @@ mod tests {
         assert_eq!(data.rows[1][0].text, "xa");
         let cell_id = table_id.with("cell").with(1usize).with(0usize);
         assert!(ctx.memory(|m| m.has_focus(cell_id)));
+    }
+
+    /// One frame of an `EditableTable` with `events`.
+    fn table_frame(
+        ctx: &egui::Context,
+        table_id: egui::Id,
+        data: &mut TableData,
+        events: Vec<egui::Event>,
+    ) {
+        let raw = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw, |ctx| {
+            egui::CentralPanel::default().show_inside(ctx, |ui| {
+                EditableTable::new(data).id(table_id).show(ui);
+            });
+        });
+    }
+
+    fn key_press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn set_pending_focus(ctx: &egui::Context, table_id: egui::Id, cell: (usize, usize)) {
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_insert_with(table_id.with("edit_state"), TableEditState::new)
+                .pending_focus = Some(cell);
+        });
+    }
+
+    #[test]
+    fn table_enter_on_the_deferred_focus_frame_moves_down() {
+        // Click a cell, then Enter on the frame its TextEdit takes focus: Enter must
+        // move to the next row, not reach the TextEdit as a newline (turned into a
+        // space by the single-line cleanup).
+        let ctx = egui::Context::default();
+        crate::fonts::setup_fonts_lazy(&ctx);
+        let table_id = egui::Id::new("enter_on_focus_frame");
+        let mut data = TableData::new(2, 3);
+        data.rows[1][0] = TableCellData::new("a");
+
+        table_frame(&ctx, table_id, &mut data, Vec::new());
+        set_pending_focus(&ctx, table_id, (1, 0));
+        table_frame(&ctx, table_id, &mut data, vec![key_press(egui::Key::Enter)]);
+        table_frame(&ctx, table_id, &mut data, Vec::new());
+
+        assert_eq!(data.rows[1][0].text, "a");
+        let below = table_id.with("cell").with(2usize).with(0usize);
+        assert!(ctx.memory(|m| m.has_focus(below)), "Enter moves down a row");
+    }
+
+    #[test]
+    fn table_text_after_tab_reaches_only_the_new_cell() {
+        // Tab from (1,0) to (1,1), then type: the old cell must not get the text too.
+        let ctx = egui::Context::default();
+        crate::fonts::setup_fonts_lazy(&ctx);
+        let table_id = egui::Id::new("text_after_tab");
+        let mut data = TableData::new(2, 2);
+
+        table_frame(&ctx, table_id, &mut data, Vec::new());
+        set_pending_focus(&ctx, table_id, (1, 0));
+        table_frame(&ctx, table_id, &mut data, Vec::new());
+        // egui keeps Tab in a TextEdit (`lock_focus`) only once it has had focus
+        // for a whole frame, so let the focused cell settle first.
+        table_frame(&ctx, table_id, &mut data, Vec::new());
+        table_frame(&ctx, table_id, &mut data, vec![key_press(egui::Key::Tab)]);
+        table_frame(
+            &ctx,
+            table_id,
+            &mut data,
+            vec![egui::Event::Text("x".into())],
+        );
+
+        assert_eq!(data.rows[1][0].text, "", "old cell unchanged");
+        assert_eq!(data.rows[1][1].text, "x", "new cell gets the text");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
