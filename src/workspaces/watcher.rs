@@ -132,6 +132,12 @@ pub fn filter_events(
                 WorkspaceEvent::Error(_) => return true, // Always pass through errors
             };
 
+            // A save's own temporary file (#207) is created and renamed away
+            // within the save; it must not refresh the workspace tree.
+            if crate::files::safe_write::is_save_temp_file(path) {
+                return false;
+            }
+
             // Check if any component of the path matches a hidden pattern
             for component in path.components() {
                 if let std::path::Component::Normal(name) = component {
@@ -191,5 +197,21 @@ mod tests {
 
         let filtered = filter_events(events, &hidden);
         assert_eq!(filtered.len(), 1);
+    }
+
+    #[test]
+    fn test_filter_events_drops_save_temp_files() {
+        // A save writes `.ferrite-save-*.tmp` and renames it over the document (#207).
+        let temp = PathBuf::from("/workspace/.ferrite-save-note.md-42-0.tmp");
+        let doc = PathBuf::from("/workspace/note.md");
+        let events = vec![
+            WorkspaceEvent::FileCreated(temp.clone()),
+            WorkspaceEvent::FileModified(temp),
+            WorkspaceEvent::FileModified(doc.clone()),
+        ];
+
+        let filtered = filter_events(events, &[]);
+        assert_eq!(filtered.len(), 1);
+        assert!(matches!(&filtered[0], WorkspaceEvent::FileModified(p) if *p == doc));
     }
 }

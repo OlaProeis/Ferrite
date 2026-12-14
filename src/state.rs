@@ -5933,9 +5933,12 @@ impl AppState {
         encoded_bytes: Vec<u8>,
         save_as: bool,
     ) -> Result<SaveCompletion, crate::error::Error> {
-        std::fs::write(&path, &encoded_bytes).map_err(|e| crate::error::Error::FileWrite {
-            path: path.clone(),
-            source: e,
+        // Temp file + rename: a failed write must not truncate the document (#207).
+        crate::files::safe_write::write_replace(&path, &encoded_bytes).map_err(|e| {
+            crate::error::Error::FileWrite {
+                path: path.clone(),
+                source: e,
+            }
         })?;
 
         let encoding = {
