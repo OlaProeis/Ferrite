@@ -3684,3 +3684,39 @@ Visible body
         parse_markdown(&source).expect("test_html_entities.md must parse without panic");
     }
 }
+
+#[cfg(test)]
+mod indented_code_in_list_tests {
+    use super::*;
+
+    /// #193: a 4-space indented code block under a list item is a child of the
+    /// item (the list renderer draws an item's child blocks), not lost text.
+    #[test]
+    fn indented_code_block_is_child_of_list_item() {
+        for (src, literal) in [
+            (
+                "1. Lorem ipsum\n\n       Code block\n       Code block\n\n2. Dolor sit amet\n",
+                "Code block\nCode block\n",
+            ),
+            (
+                "- Lorem ipsum\n\n      Code block\n\n- Dolor\n",
+                "Code block\n",
+            ),
+        ] {
+            let doc = parse_markdown(src).unwrap();
+            let list = &doc.root.children[0];
+            assert!(matches!(list.node_type, MarkdownNodeType::List { .. }));
+            assert_eq!(list.children.len(), 2, "{src:?}");
+            let first = &list.children[0];
+            assert!(matches!(first.node_type, MarkdownNodeType::Item));
+            assert!(matches!(
+                first.children[0].node_type,
+                MarkdownNodeType::Paragraph
+            ));
+            match &first.children[1].node_type {
+                MarkdownNodeType::CodeBlock { literal: got, .. } => assert_eq!(got, literal),
+                other => panic!("expected code block, got {other:?} for {src:?}"),
+            }
+        }
+    }
+}
