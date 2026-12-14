@@ -4833,6 +4833,35 @@ impl AppState {
         self.working_window_id = PRIMARY_WINDOW_ID;
     }
 
+    /// Point `focused_window_id` and `working_window_id` at windows that exist (#214).
+    ///
+    /// Either id can be left naming a window that is gone (closed between frames, or
+    /// not part of a restored session). `context_window()` then aborts with "working
+    /// window must exist" on the next read of the active tab. A stale focused id falls
+    /// back to the primary window (or the first one); a stale working id follows the
+    /// focused window. With no windows at all, the primary strip is rebuilt.
+    pub fn retarget_stale_window_ids(&mut self) {
+        self.ensure_primary_window();
+        if self.window_by_id(self.focused_window_id).is_none() {
+            self.focused_window_id = self.primary_or_first_window_id();
+        }
+        if self.window_by_id(self.working_window_id).is_none() {
+            self.working_window_id = self.focused_window_id;
+        }
+    }
+
+    /// The primary window id when that window exists, otherwise the first window's id.
+    pub fn primary_or_first_window_id(&self) -> WindowId {
+        if self.window_by_id(PRIMARY_WINDOW_ID).is_some() {
+            PRIMARY_WINDOW_ID
+        } else {
+            self.windows
+                .first()
+                .map(|w| w.id)
+                .unwrap_or(PRIMARY_WINDOW_ID)
+        }
+    }
+
     pub fn window_count(&self) -> usize {
         self.windows.len()
     }
@@ -11983,6 +12012,67 @@ mod tests {
         assert!(!state.ui.show_confirm_dialog);
         assert!(state.close_document_window(second_window));
         assert_eq!(state.window_count(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "working window must exist")]
+    fn test_stale_working_window_id_panics_without_retarget() {
+        // #214: the panic the retarget prevents.
+        let mut state = AppState::with_settings(Settings::default());
+        state.working_window_id = 99;
+        let _ = state.active_tab_id();
+    }
+
+    #[test]
+    fn test_retarget_stale_working_window_follows_focused() {
+        let mut state = AppState::with_settings(Settings::default());
+        let second_window = state.new_document_window();
+        state.set_focused_window(second_window);
+        state.working_window_id = 99; // a window that no longer exists
+
+        state.retarget_stale_window_ids();
+
+        assert_eq!(state.working_window_id, second_window);
+        assert!(state.active_tab_id().is_some());
+    }
+
+    #[test]
+    fn test_retarget_stale_focused_and_working_fall_back_to_primary() {
+        let mut state = AppState::with_settings(Settings::default());
+        state.focused_window_id = 98;
+        state.working_window_id = 99;
+
+        state.retarget_stale_window_ids();
+
+        assert_eq!(state.focused_window_id, PRIMARY_WINDOW_ID);
+        assert_eq!(state.working_window_id, PRIMARY_WINDOW_ID);
+        assert!(state.active_tab_id().is_some());
+    }
+
+    #[test]
+    fn test_retarget_keeps_valid_ids() {
+        let mut state = AppState::with_settings(Settings::default());
+        let second_window = state.new_document_window();
+        state.set_focused_window(second_window);
+        state.working_window_id = PRIMARY_WINDOW_ID;
+
+        state.retarget_stale_window_ids();
+
+        assert_eq!(state.focused_window_id, second_window);
+        assert_eq!(state.working_window_id, PRIMARY_WINDOW_ID);
+    }
+
+    #[test]
+    fn test_retarget_rebuilds_primary_when_no_windows() {
+        let mut state = AppState::with_settings(Settings::default());
+        state.windows.clear();
+        state.working_window_id = 7;
+
+        state.retarget_stale_window_ids();
+
+        assert_eq!(state.window_count(), 1);
+        assert_eq!(state.working_window_id, PRIMARY_WINDOW_ID);
+        let _ = state.active_tab_id(); // must not panic
     }
 
     #[test]

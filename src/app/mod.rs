@@ -2799,8 +2799,11 @@ impl FerriteApp {
 impl eframe::App for FerriteApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // The previous frame can leave either window id naming a window that is gone;
+        // fix them before anything reads the active tab (#214).
+        self.state.retarget_stale_window_ids();
         self.track_tab_activation();
-        self.state.working_window_id = crate::state::PRIMARY_WINDOW_ID;
+        self.state.working_window_id = self.state.primary_or_first_window_id();
         let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         if self.viewport_was_focused && !is_focused {
             self.flush_active_rendered_session(&ctx);
