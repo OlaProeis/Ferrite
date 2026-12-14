@@ -997,6 +997,42 @@ fn arrow_nav_scroll_offset(
 /// How much of a block must show for arrow navigation to leave the scroll alone.
 const ARROW_NAV_MIN_VISIBLE_PX: f32 = 24.0;
 
+fn arrow_nav_reveal_key() -> egui::Id {
+    egui::Id::new("ferrite_rendered_arrow_nav_reveal")
+}
+
+/// Passes after an arrow move during which its target may still be revealed.
+const ARROW_NAV_REVEAL_PASSES: u64 = 5;
+
+/// Scroll the block activated by the last arrow move into view, once it is drawn.
+///
+/// Uses the widget's real rect, so a list item deep inside a long list is shown
+/// even when its list is already partly visible. `scroll_to_rect` with no align
+/// moves only as far as needed and not at all when the rect is visible, so this
+/// never makes the view jump (#224).
+fn reveal_arrow_nav_target(ui: &mut Ui, nav_scroll_id: egui::Id) {
+    let Some((id, set_at)) =
+        ui.memory(|m| m.data.get_temp::<(egui::Id, u64)>(arrow_nav_reveal_key()))
+    else {
+        return;
+    };
+    let pass = ui.ctx().cumulative_pass_nr();
+    if pass <= set_at {
+        return; // the move happened this pass: the editor is not drawn yet
+    }
+    // A block-level scroll is still pending: its rect would be stale.
+    if ui.memory(|m| m.data.get_temp::<f32>(nav_scroll_id).is_some()) {
+        return;
+    }
+    let rect = ui.ctx().read_response(id).map(|r| r.rect);
+    if rect.is_some() || pass > set_at + ARROW_NAV_REVEAL_PASSES {
+        ui.memory_mut(|m| m.data.remove::<(egui::Id, u64)>(arrow_nav_reveal_key()));
+    }
+    if let Some(rect) = rect {
+        ui.scroll_to_rect(rect, None);
+    }
+}
+
 fn apply_pending_arrow_navigation(
     ui: &mut Ui,
     session: &mut RenderedEditSession,
@@ -1007,6 +1043,8 @@ fn apply_pending_arrow_navigation(
     scroll_rect: egui::Rect,
     viewport: egui::Rect,
 ) {
+    reveal_arrow_nav_target(ui, nav_scroll_id);
+
     if matches!(
         session.active,
         Some(BlockRef::TableCell { .. } | BlockRef::CodeBlock { .. })
@@ -1134,6 +1172,15 @@ fn apply_pending_arrow_navigation(
     }
 
     remember_arrow_nav_sel(ui, target);
+    // The culling bounds above are per top-level block: for an item of a long
+    // list they span the whole list, so the item itself may still be off-screen.
+    // Once its editor is drawn, `reveal_arrow_nav_target` scrolls it into view.
+    let pass = ui.ctx().cumulative_pass_nr();
+    let target_id = target.widget_id(ui);
+    ui.memory_mut(|m| {
+        m.data
+            .insert_temp(arrow_nav_reveal_key(), (target_id, pass));
+    });
 
     seed_session_block_text(session, target, source, edit_state);
     if matches!(
@@ -9680,7 +9727,26 @@ fn match_list_marker(line: &str) -> Option<(usize, &str)> {
             return Some((prefix_len, &line[prefix_len..]));
         }
     }
+
+    // A marker with nothing after it (`-`, `*`, `+`, `1.`, `1)`) is an empty
+    // item; `update_source_range` adds the space when text is typed into it.
+    if is_bare_list_marker(trimmed) {
+        return Some((line.len(), ""));
+    }
     None
+}
+
+/// True for a list marker with no trailing space or content: `-`, `*`, `+`, `1.`, `1)`.
+fn is_bare_list_marker(s: &str) -> bool {
+    match s {
+        "-" | "*" | "+" => true,
+        _ => {
+            let digits = s.trim_end_matches(['.', ')']);
+            s.len() == digits.len() + 1
+                && (1..=9).contains(&digits.len())
+                && digits.bytes().all(|b| b.is_ascii_digit())
+        }
+    }
 }
 
 /// Split a source line into `(indent + '>' markers + optional list marker, content)`.
@@ -9770,8 +9836,15 @@ fn update_source_range(
         if let Some(indent) = original_indent {
             new_lines.push(format!("{}{}", indent, content_line));
         } else if idx == 0 && !prefix.is_empty() {
-            // First line: preserve the original prefix
-            new_lines.push(format!("{}{}", prefix, content_line));
+            // First line: preserve the original prefix. A bare marker (`-`, `1.`)
+            // needs a space before text, or `-x` would no longer be a list item.
+            let marker = prefix.trim_start_matches(|c: char| c == '>' || c.is_whitespace());
+            let sep = if !content_line.is_empty() && is_bare_list_marker(marker) {
+                " "
+            } else {
+                ""
+            };
+            new_lines.push(format!("{}{}{}", prefix, sep, content_line));
         } else if idx > 0 && !prefix.is_empty() {
             // Continuation: reuse quote markers (not only indent); hang list markers.
             new_lines.push(format!("{}{}", continuation_prefix(prefix), content_line));
@@ -11937,6 +12010,31 @@ mod tests {
         let (_seeded, committed) =
             seed_mutate_commit("- \n  - child\n", BlockRef::ListItem { line: 1, item: 0 });
         assert_eq!(committed, "- x\n  - child\n");
+    }
+
+    #[test]
+    fn roundtrip_bare_marker_list_item_keeps_marker() {
+        use crate::markdown::rendered_session::BlockRef;
+
+        // `-` / `1.` with nothing after (no trailing space) is an empty item too.
+        for (src, block, want) in [
+            (
+                "-\n- next\n",
+                BlockRef::ListItem { line: 1, item: 0 },
+                "- x\n- next\n",
+            ),
+            ("*\n", BlockRef::ListItem { line: 1, item: 0 }, "* x\n"),
+            (
+                "1.\n2. b\n",
+                BlockRef::ListItem { line: 1, item: 0 },
+                "1. x\n2. b\n",
+            ),
+            ("  -\n", BlockRef::ListItem { line: 1, item: 0 }, "  - x\n"),
+        ] {
+            let (seeded, committed) = seed_mutate_commit(src, block);
+            assert_eq!(seeded, "", "seed for {src:?}");
+            assert_eq!(committed, want, "commit for {src:?}");
+        }
     }
 
     /// A task item hard-wrapped over several source lines with a hanging indent

@@ -3438,7 +3438,31 @@ impl<'a> EditableTable<'a> {
                                                                 .fonts_mut(|f| f.layout_job(job))
                                                         };
 
-                                                    let mut output =
+                                                    // Take the deferred focus (and caret) before the
+                                                    // TextEdit runs, so keys typed on this frame
+                                                    // already reach the cell. The click frame only
+                                                    // set `pending_focus`, while the cell was not drawn.
+                                                    if wants_focus {
+                                                        ui.memory_mut(|m| m.request_focus(cell_id));
+                                                        if let Some(pos) =
+                                                            edit_state.pending_cursor_char.take()
+                                                        {
+                                                            let mut state =
+                                                                egui::text_edit::TextEditState::load(
+                                                                    ui.ctx(),
+                                                                    cell_id,
+                                                                )
+                                                                .unwrap_or_default();
+                                                            state.cursor.set_char_range(Some(
+                                                                egui::text::CCursorRange::one(
+                                                                    egui::text::CCursor::new(pos),
+                                                                ),
+                                                            ));
+                                                            state.store(ui.ctx(), cell_id);
+                                                        }
+                                                    }
+
+                                                    let output =
                                                         TextEdit::multiline(&mut cell.text)
                                                             .id(cell_id)
                                                             .font(font)
@@ -3458,23 +3482,6 @@ impl<'a> EditableTable<'a> {
                                                     }
 
                                                     let response = output.response;
-                                                    if wants_focus {
-                                                        response.request_focus();
-                                                        if let Some(pos) =
-                                                            edit_state.pending_cursor_char.take()
-                                                        {
-                                                            let ccursor =
-                                                                egui::text::CCursor::new(pos);
-                                                            output.state.cursor.set_char_range(
-                                                                Some(
-                                                                    egui::text::CCursorRange::one(
-                                                                        ccursor,
-                                                                    ),
-                                                                ),
-                                                            );
-                                                            output.state.store(ui.ctx(), cell_id);
-                                                        }
-                                                    }
                                                     if response.has_focus() {
                                                         edit_state.focused_cell =
                                                             Some((row_idx, col_idx));
@@ -8619,6 +8626,48 @@ mod tests {
             ctx.memory(|m| m.has_focus(tid)),
             "TextEdit should still have focus after ten typing frames"
         );
+    }
+
+    #[test]
+    fn table_cell_keeps_key_typed_on_the_deferred_focus_frame() {
+        use eframe::egui::{self, Event};
+
+        // A click only sets `pending_focus` (the cell is not drawn yet). The next
+        // frame draws the TextEdit; a key arriving in that same frame must land.
+        let ctx = egui::Context::default();
+        crate::fonts::setup_fonts_lazy(&ctx);
+        let table_id = egui::Id::new("deferred_focus_table");
+        let mut data = TableData::new(2, 2);
+        data.rows[1][0] = TableCellData::new("a");
+
+        let frame = |events: Vec<Event>, data: &mut TableData| {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw, |ctx| {
+                egui::CentralPanel::default().show_inside(ctx, |ui| {
+                    EditableTable::new(data).id(table_id).show(ui);
+                });
+            });
+        };
+
+        frame(Vec::new(), &mut data);
+        ctx.data_mut(|d| {
+            let state =
+                d.get_temp_mut_or_insert_with(table_id.with("edit_state"), TableEditState::new);
+            state.pending_focus = Some((1, 0));
+            state.pending_cursor_char = Some(0);
+        });
+        frame(vec![Event::Text("x".into())], &mut data);
+
+        assert_eq!(data.rows[1][0].text, "xa");
+        let cell_id = table_id.with("cell").with(1usize).with(0usize);
+        assert!(ctx.memory(|m| m.has_focus(cell_id)));
     }
 
     // ─────────────────────────────────────────────────────────────────────────
