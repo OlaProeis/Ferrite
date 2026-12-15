@@ -82,13 +82,15 @@ This prevents a compromised API response from redirecting users to a malicious s
 
 ## Version Comparison
 
-Versions are compared as `(major, minor, patch)` tuples. Pre-release suffixes (e.g., `-hotfix.1`) are stripped before comparison:
+Ferrite compares three- or four-part versions as `(major, minor, patch, hotfix)`. A missing hotfix number counts as zero. A hyphenated suffix such as `-hotfix.1` is still ignored.
 
 ```rust
-parse_version("v0.2.6-hotfix.1") → Some((0, 2, 6))
-parse_version("0.3.0")           → Some((0, 3, 0))
+parse_version("v0.2.6.1")        → Some((0, 2, 6, 1))
+parse_version("v0.2.6-hotfix.1") → Some((0, 2, 6, 0))
+parse_version("0.3.0")           → Some((0, 3, 0, 0))
 
 is_newer("v0.2.7", "0.2.6")           → true
+is_newer("v0.2.6.1", "0.2.6")         → true
 is_newer("v0.2.6-hotfix.1", "0.2.6")  → false (same base version)
 ```
 
@@ -124,5 +126,6 @@ Located in `src/update.rs`:
 - `test_parse_version_with_prerelease` — strips `-hotfix.1`, `-beta.2`
 - `test_parse_version_invalid` — graceful `None` for bad input
 - `test_is_newer` — full comparison matrix (newer, same, older)
+- `test_is_newer_with_hotfix_number` — numeric hotfix ordering and the default of zero
 - `test_current_version` — `env!("CARGO_PKG_VERSION")` is parseable
 - `test_github_url_validation` — URL prefix validation catches spoofs

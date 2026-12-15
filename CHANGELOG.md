@@ -78,6 +78,7 @@ On `0.3.2-experimental`. Not in the v0.3.1 tag.
 
 ### Fixed
 
+- **Check for Updates** ([#212](https://github.com/OlaProeis/Ferrite/issues/212)) — Ferrite now recognizes four-part hotfix tags such as `v0.2.6.1` as newer than `0.2.6`.
 - **Raw editor line height** ([PR #204](https://github.com/OlaProeis/Ferrite/pull/204)) — Caret, selection, and line spacing follow the font's row height instead of a fixed 20px, so wrapped and unwrapped lines match and a larger font no longer overflows its row. Thanks [@AnneTheAgile](https://github.com/AnneTheAgile).
 - **Raw editor arrows, paging, and scrollbar** ([PR #203](https://github.com/OlaProeis/Ferrite/pull/203)) — Up on the first line and Down on the last line move to the line edges. Page Up/Down keep the caret on the same screen row. Arrow keys keep two lines of context. The scrollbar stays visible by default; Settings → Editor → **Always Show Scrollbar** restores the hover-only fade. Thanks [@AnneTheAgile](https://github.com/AnneTheAgile).
 - **Raw word wrap Up/Down** — With word wrap on, Up and Down move one visual row and keep the caret's pixel column. A short row no longer pulls the caret sideways, and Down from the left edge of a wrapped line reaches the next row. Left, Right, Home, End, a click, or typing starts a new column. See [`word-wrap.md`](docs/technical/editor/word-wrap.md).
