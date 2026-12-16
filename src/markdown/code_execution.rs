@@ -658,8 +658,6 @@ fn configure_shell_command(dispatch: &ShellDispatch, script: &Path, cwd: &Path) 
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    suppress_console_window(&mut cmd);
-    ProcessTree::configure(&mut cmd);
     cmd
 }
 
@@ -680,8 +678,8 @@ fn run_shell(
 
         let mut cmd = configure_shell_command(dispatch, &path, cwd);
 
-        match cmd.spawn() {
-            Ok(child) => return wait_child(child, timeout, handle),
+        match ProcessTree::spawn(&mut cmd, CHILD_CREATION_FLAGS) {
+            Ok((child, tree)) => return wait_child(child, tree, timeout, handle),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 last_io_err = Some(
                     rust_i18n::t!(
@@ -738,11 +736,9 @@ fn run_python(
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        suppress_console_window(&mut cmd);
-        ProcessTree::configure(&mut cmd);
 
-        match cmd.spawn() {
-            Ok(child) => return wait_child(child, timeout, handle),
+        match ProcessTree::spawn(&mut cmd, CHILD_CREATION_FLAGS) {
+            Ok((child, tree)) => return wait_child(child, tree, timeout, handle),
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(RunError::Spawn(format!("Failed to spawn {exe}: {e}"))),
         }
@@ -750,24 +746,18 @@ fn run_python(
     Err(RunError::Spawn("Python was not found in PATH.".into()))
 }
 
-#[cfg(target_os = "windows")]
-fn suppress_console_window(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(target_os = "windows"))]
-fn suppress_console_window(_cmd: &mut Command) {}
+/// Windows creation flags for a run: `CREATE_NO_WINDOW`, so no console flashes
+/// up. Passed to [`ProcessTree::spawn`], which sets them (ignored elsewhere).
+const CHILD_CREATION_FLAGS: u32 = 0x0800_0000;
 
 fn wait_child(
     mut child: std::process::Child,
+    tree: ProcessTree,
     timeout: Duration,
     handle: Option<&RunHandle>,
 ) -> Result<i32, RunError> {
-    // Everything the script starts joins one process group / Job Object, so
-    // Stop and the timeout end the whole tree, not just the direct child (#210).
-    let tree = ProcessTree::attach(&child);
+    // Everything the script starts joined one process group / Job Object at
+    // spawn, so Stop and the timeout end the whole tree, not just the child (#210).
 
     // Dedicated reader threads keep the pipes drained (so the child never
     // blocks on a full pipe) and never starve the `try_wait` / timeout loop.

@@ -251,11 +251,10 @@ pub fn execute_pipeline(
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        ProcessTree::configure(&mut cmd);
 
         // Spawn the process
-        let mut child: Child = match cmd.spawn() {
-            Ok(c) => c,
+        let (mut child, tree): (Child, ProcessTree) = match ProcessTree::spawn(&mut cmd, 0) {
+            Ok(spawned) => spawned,
             Err(e) => {
                 let _ = result_tx.send(failed_result(
                     start,
@@ -264,7 +263,6 @@ pub fn execute_pipeline(
                 return;
             }
         };
-        let tree = ProcessTree::attach(&child);
 
         // Feed stdin on its own thread so a command that does not read its input
         // cannot block the cancel/timeout loop (#208). The pipe closes when the
