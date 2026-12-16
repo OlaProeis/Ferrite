@@ -3070,11 +3070,16 @@ impl<'a> EditableTable<'a> {
         // Honor it by treating the existing buffered edits as committable on this frame.
         let force_commit_requested = take_table_force_commit(ui, table_line);
 
-        // Cross-table pending focus from a table rendered earlier this frame.
+        // Cross-table pending focus from a table rendered earlier this frame. A click
+        // in this table set both `pending_focus` and this record: consume it either
+        // way, or a later frame would send focus back to the clicked cell after
+        // Enter/Tab had moved on.
         if let Some((tid, row, col)) = global.pending_cell {
-            if tid == table_id && edit_state.pending_focus.is_none() {
-                edit_state.pending_focus = Some((row, col));
-                edit_state.pending_cursor_char = None;
+            if tid == table_id {
+                if edit_state.pending_focus.is_none() {
+                    edit_state.pending_focus = Some((row, col));
+                    edit_state.pending_cursor_char = None;
+                }
                 global.pending_cell = None;
             }
         }
@@ -8699,10 +8704,13 @@ mod tests {
         }
     }
 
+    /// What a click on `cell` leaves behind (`request_table_cell_focus`).
     fn set_pending_focus(ctx: &egui::Context, table_id: egui::Id, cell: (usize, usize)) {
         ctx.data_mut(|d| {
             d.get_temp_mut_or_insert_with(table_id.with("edit_state"), TableEditState::new)
                 .pending_focus = Some(cell);
+            d.get_temp_mut_or_insert_with(table_global_focus_id(), TableGlobalFocus::default)
+                .pending_cell = Some((table_id, cell.0, cell.1));
         });
     }
 
@@ -8720,7 +8728,10 @@ mod tests {
         table_frame(&ctx, table_id, &mut data, Vec::new());
         set_pending_focus(&ctx, table_id, (1, 0));
         table_frame(&ctx, table_id, &mut data, vec![key_press(egui::Key::Enter)]);
-        table_frame(&ctx, table_id, &mut data, Vec::new());
+        // A few more frames: focus must not jump back to the clicked cell.
+        for _ in 0..4 {
+            table_frame(&ctx, table_id, &mut data, Vec::new());
+        }
 
         assert_eq!(data.rows[1][0].text, "a");
         let below = table_id.with("cell").with(2usize).with(0usize);
