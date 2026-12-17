@@ -1841,6 +1841,36 @@ impl<'a> MarkdownEditor<'a> {
             });
         }
 
+        // Navigation buttons (top-right of the scroll area): Top, Middle, Bottom.
+        // Handled before the scroll area, so a click cancels a pending arrow-move
+        // reveal before `apply_pending_arrow_navigation` can scroll to it. They are
+        // placed from the previous pass's viewport and content height; the target
+        // offset is applied next pass through `nav_scroll_id`.
+        let nav_buttons_rect_id = id.with("nav_buttons_rect");
+        let nav_buttons_at: Option<(egui::Rect, f32)> =
+            ui.memory(|mem| mem.data.get_temp(nav_buttons_rect_id));
+        if let Some((viewport_rect, content_height)) = nav_buttons_at {
+            let is_dark_mode = ui.visuals().dark_mode;
+            // A child that takes no space, so the scroll area keeps its place.
+            let mut nav_ui = ui.new_child(egui::UiBuilder::new().id_salt("rendered_nav_buttons"));
+            let nav_action = render_nav_buttons(&mut nav_ui, viewport_rect, is_dark_mode);
+            if nav_action != NavAction::None {
+                cancel_arrow_nav_reveal(ui, nav_scroll_id, self.source_epoch);
+                let viewport_height = viewport_rect.height();
+                let target_offset = match nav_action {
+                    NavAction::Top => 0.0,
+                    // Center the middle of the document in the viewport
+                    NavAction::Middle => (content_height / 2.0 - viewport_height / 2.0).max(0.0),
+                    NavAction::Bottom => (content_height - viewport_height).max(0.0),
+                    NavAction::None => 0.0, // unreachable
+                };
+                ui.memory_mut(|mem| {
+                    mem.data.insert_temp(nav_scroll_id, target_offset);
+                });
+                ui.ctx().request_repaint();
+            }
+        }
+
         // Render the document in a scroll area
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(id.with("rendered_scroll"))
@@ -2469,40 +2499,13 @@ impl<'a> MarkdownEditor<'a> {
             }
         }
 
-        // Render navigation buttons overlay (top-left corner of scroll area)
-        // These buttons allow quick jumping to top, middle, or bottom of the document
-        let is_dark_mode = ui.visuals().dark_mode;
-        let nav_action = render_nav_buttons(ui, scroll_output.inner_rect, is_dark_mode);
-
-        // Handle navigation button actions by storing target scroll offset in memory
-        // This will be applied on the next frame
-        if nav_action != NavAction::None {
-            cancel_arrow_nav_reveal(ui, nav_scroll_id, source_epoch);
-            let content_height = scroll_output.content_size.y;
-            let viewport_height = scroll_output.inner_rect.height();
-
-            let target_offset = match nav_action {
-                NavAction::Top => 0.0,
-                NavAction::Middle => {
-                    // Center the middle of the document in the viewport
-                    let middle = content_height / 2.0;
-                    (middle - viewport_height / 2.0).max(0.0)
-                }
-                NavAction::Bottom => {
-                    // Scroll to show the bottom of the document
-                    (content_height - viewport_height).max(0.0)
-                }
-                NavAction::None => 0.0, // unreachable
-            };
-
-            // Store the target offset in egui memory for the next frame
-            ui.memory_mut(|mem| {
-                mem.data.insert_temp(nav_scroll_id, target_offset);
-            });
-
-            // Request repaint to apply the scroll on the next frame
-            ui.ctx().request_repaint();
-        }
+        // Where the nav buttons go next pass (see their handling before the scroll area).
+        ui.memory_mut(|mem| {
+            mem.data.insert_temp(
+                nav_buttons_rect_id,
+                (scroll_output.inner_rect, scroll_output.content_size.y),
+            );
+        });
 
         // Apply any pending structural edits
         let mut structural_changed = false;
@@ -12099,6 +12102,102 @@ mod tests {
                     .is_none());
             });
         });
+    }
+
+    #[test]
+    fn nav_button_click_cancels_the_arrow_reveal_before_it_scrolls() {
+        // Through `MarkdownEditor`: an arrow-move reveal is pending for a widget far
+        // below the view, and the same pass clicks the Top button. The click must
+        // drop the reveal before `apply_pending_arrow_navigation` scrolls to it, so
+        // the view stays at the top on that pass and after it.
+        let ctx = egui::Context::default();
+        crate::fonts::setup_fonts_lazy(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let editor_id = egui::Id::new("nav_button_reveal_test");
+        let nav = editor_id.with("nav_scroll_target");
+        let target = egui::Id::new("nav_button_reveal_target");
+        let mut content: String = (0..200).map(|i| format!("Paragraph {i}\n\n")).collect();
+
+        let mut run_frame = |events: Vec<egui::Event>, reveal: bool| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show_inside(ctx, |ui| {
+                        // The reveal's target: a widget far below the view.
+                        let far = egui::Rect::from_min_size(
+                            egui::pos2(10.0, 5000.0),
+                            egui::vec2(100.0, 20.0),
+                        );
+                        let _ = ui.interact(far, target, egui::Sense::hover());
+                        if reveal {
+                            let pending: ArrowNavReveal = (target, 0, true);
+                            ui.memory_mut(|m| {
+                                m.data.insert_temp(arrow_nav_reveal_key(nav, 0), pending)
+                            });
+                        }
+                        let _ = MarkdownEditor::new(&mut content)
+                            .mode(EditorMode::Rendered)
+                            .font_size(14.0)
+                            .id(editor_id)
+                            .show(ui);
+                    });
+                },
+            );
+            painted_galleys(&output)
+        };
+        let first_para_y = |painted: &[(egui::Pos2, String)]| {
+            painted
+                .iter()
+                .find(|(_, text)| text == "Paragraph 0")
+                .map(|(pos, _)| pos.y)
+        };
+
+        let mut painted = Vec::new();
+        for _ in 0..3 {
+            painted = run_frame(Vec::new(), false);
+        }
+        let top_y = first_para_y(&painted).expect("first paragraph painted at the top");
+
+        // Hover the top-right corner so the buttons are drawn, then find Top.
+        let near_buttons = egui::pos2(screen.max.x - 30.0, screen.min.y + 30.0);
+        let mut top_button = None;
+        for _ in 0..2 {
+            painted = run_frame(vec![egui::Event::PointerMoved(near_buttons)], false);
+            top_button = painted
+                .iter()
+                .find(|(_, text)| text == crate::ui::phosphor_icons::CARET_UP)
+                .map(|(pos, _)| *pos + egui::vec2(3.0, 3.0));
+        }
+        let top_button = top_button.expect("Top nav button drawn");
+
+        let button = |pressed| egui::Event::PointerButton {
+            pos: top_button,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let click = vec![
+            egui::Event::PointerMoved(top_button),
+            button(true),
+            button(false),
+        ];
+        assert_eq!(first_para_y(&run_frame(click, true)), Some(top_y));
+        assert!(
+            ctx.data(|d| d.get_temp::<ArrowNavReveal>(arrow_nav_reveal_key(nav, 0)))
+                .is_none(),
+            "the Top click must drop the pending reveal"
+        );
+        for _ in 0..10 {
+            assert_eq!(
+                first_para_y(&run_frame(Vec::new(), false)),
+                Some(top_y),
+                "the view must not move toward the dropped reveal's target"
+            );
+        }
     }
 
     #[test]
