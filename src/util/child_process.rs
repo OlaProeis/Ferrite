@@ -167,8 +167,10 @@ impl ProcessTree {
     ///
     /// If the job cannot be set up the child still runs, and
     /// [`Self::tracks_descendants`] is false; [`Self::kill`] then ends the tree by
-    /// parent process id instead. If the child cannot be resumed it is killed and
-    /// the error returned.
+    /// parent process id instead. If the child cannot be resumed it is killed
+    /// (through its job too, when there is one) and the error returned; if that
+    /// kill fails as well, the error says so, since the process may stay
+    /// suspended.
     ///
     /// [`CommandExt::creation_flags`]: std::os::windows::process::CommandExt::creation_flags
     pub fn spawn(cmd: &mut Command, windows_creation_flags: u32) -> io::Result<(Child, Self)> {
@@ -197,12 +199,15 @@ impl ProcessTree {
                 }
             };
             if let Err(e) = resume_process(child.id()) {
-                let _ = child.kill();
-                let _ = wait_bounded(&mut child, KILL_WAIT);
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("cannot start the process: {e}"),
-                ));
+                let pid = child.id();
+                let message = match end_unstarted(&mut child, job.as_ref()) {
+                    Ok(()) => format!("cannot start the process: {e}"),
+                    Err(kill) => format!(
+                        "cannot start the process: {e}; killing it failed too ({kill}), \
+                         so process {pid} may still exist, suspended"
+                    ),
+                };
+                return Err(io::Error::new(e.kind(), message));
             }
             Ok((child, Self { job }))
         }
@@ -231,34 +236,67 @@ impl ProcessTree {
 
     /// Kill the child and every process it started, then reap the child.
     ///
-    /// Waits at most [`KILL_WAIT`] for the child to exit and returns whether it
-    /// did, so a process that does not die cannot stall Stop or a timeout.
-    pub fn kill(&self, child: &mut Child) -> bool {
+    /// The tree kill is the process group (Unix) or the Job Object (Windows);
+    /// `taskkill /T` by parent id only when the job could not be set up. The
+    /// child itself is then killed directly as well, and waited for at most
+    /// [`KILL_WAIT`], so a process that does not die cannot stall Stop or a
+    /// timeout.
+    ///
+    /// An error means the tree kill failed (descendants may still run) or the
+    /// child did not exit in time. It is also logged.
+    pub fn kill(&self, child: &mut Child) -> io::Result<()> {
+        let pid = child.id();
+        let tree = self.kill_tree(pid);
+        let _ = child.kill();
+        let reaped = wait_bounded(child, KILL_WAIT);
+        let result = match tree {
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!("could not end the processes started by process {pid}: {e}"),
+            )),
+            Ok(()) if !reaped => Err(io::Error::new(
+                ErrorKind::TimedOut,
+                format!("process {pid} did not exit within {KILL_WAIT:?} of being killed"),
+            )),
+            Ok(()) => Ok(()),
+        };
+        if let Err(e) = &result {
+            log::warn!("{e}");
+        }
+        result
+    }
+
+    /// Kill every process in the tree of `pid` (the child included).
+    fn kill_tree(&self, pid: u32) -> io::Result<()> {
         #[cfg(unix)]
         {
+            let _ = self;
             // `process_group(0)` made the child the leader of group `pid`.
-            if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
-                // SAFETY: plain syscall; a negative pid addresses the process group.
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
+            let pgid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
+            // SAFETY: plain syscall; a negative pid addresses the process group.
+            if unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+                return Ok(());
+            }
+            let e = io::Error::last_os_error();
+            // ESRCH: no process is left in the group, so nothing survives.
+            if e.raw_os_error() == Some(libc::ESRCH) {
+                Ok(())
+            } else {
+                Err(e)
             }
         }
         #[cfg(windows)]
-        match &self.job {
-            Some(job) => job.terminate(),
-            None => kill_tree_by_parent_id(child.id()),
+        {
+            match &self.job {
+                Some(job) => job.terminate(),
+                None => kill_tree_by_parent_id(pid),
+            }
         }
-        let _ = child.kill();
-        let reaped = wait_bounded(child, KILL_WAIT);
-        if !reaped {
-            log::warn!(
-                "Process {} did not exit within {:?} of being killed",
-                child.id(),
-                KILL_WAIT
-            );
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (self, pid);
+            Ok(())
         }
-        reaped
     }
 }
 
@@ -276,23 +314,72 @@ fn wait_bounded(child: &mut Child, limit: Duration) -> bool {
 
 /// Without a job: end `pid` and its descendants with `taskkill /T`, which walks
 /// the parent process ids. Bounded, like the rest of [`ProcessTree::kill`].
+///
+/// Runs the `taskkill.exe` in the system directory, never one found on `PATH`.
+/// A missing binary, a nonzero exit, or no exit within [`KILL_WAIT`] is an error.
 #[cfg(windows)]
-fn kill_tree_by_parent_id(pid: u32) {
+fn kill_tree_by_parent_id(pid: u32) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let spawned = Command::new("taskkill")
+    let mut taskkill = Command::new(taskkill_path()?)
         .args(["/T", "/F", "/PID", &pid.to_string()])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-    if let Ok(mut taskkill) = spawned {
-        if !wait_bounded(&mut taskkill, KILL_WAIT) {
-            let _ = taskkill.kill();
-            let _ = wait_bounded(&mut taskkill, KILL_WAIT);
-        }
+        .spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot run taskkill: {e}")))?;
+    if !wait_bounded(&mut taskkill, KILL_WAIT) {
+        let _ = taskkill.kill();
+        let _ = wait_bounded(&mut taskkill, KILL_WAIT);
+        return Err(io::Error::new(
+            ErrorKind::TimedOut,
+            format!("taskkill did not finish within {KILL_WAIT:?}"),
+        ));
     }
+    match taskkill.try_wait()? {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => Err(io::Error::other(format!("taskkill failed ({status})"))),
+        None => Err(io::Error::other("taskkill exit status unavailable")),
+    }
+}
+
+/// `taskkill.exe` in the Windows system directory (normally `C:\Windows\System32`).
+#[cfg(windows)]
+fn taskkill_path() -> io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is a writable buffer; the call writes at most its length.
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= buf.len() {
+        return Err(io::Error::other("system directory path too long"));
+    }
+    let dir = std::path::PathBuf::from(OsString::from_wide(&buf[..len]));
+    Ok(dir.join("taskkill.exe"))
+}
+
+/// End a child that was created suspended and could not be resumed: through
+/// its job when there is one, and directly. Ok once the child has exited.
+#[cfg(windows)]
+fn end_unstarted(child: &mut Child, job: Option<&JobHandle>) -> io::Result<()> {
+    let job_result = job.map(JobHandle::terminate);
+    let kill_result = child.kill();
+    if wait_bounded(child, KILL_WAIT) {
+        return Ok(());
+    }
+    Err(match (kill_result, job_result) {
+        (Err(e), _) | (Ok(()), Some(Err(e))) => e,
+        (Ok(()), _) => io::Error::new(
+            ErrorKind::TimedOut,
+            format!("it did not exit within {KILL_WAIT:?}"),
+        ),
+    })
 }
 
 /// Resume the threads of a process created with `CREATE_SUSPENDED`.
@@ -394,13 +481,11 @@ impl JobHandle {
         Ok(Self(job.0 as isize))
     }
 
-    fn terminate(&self) {
+    fn terminate(&self) -> io::Result<()> {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::JobObjects::TerminateJobObject;
         // SAFETY: the handle stays valid until `Drop`.
-        unsafe {
-            let _ = TerminateJobObject(HANDLE(self.0 as *mut _), 1);
-        }
+        unsafe { TerminateJobObject(HANDLE(self.0 as *mut _), 1) }.map_err(win_err)
     }
 }
 
@@ -476,7 +561,7 @@ mod tests {
         thread::sleep(Duration::from_millis(500));
 
         let start = Instant::now();
-        assert!(tree.kill(&mut child), "child reaped");
+        assert!(tree.kill(&mut child).is_ok(), "child reaped");
         // With the whole tree gone, the pipe closes and the reader finishes.
         assert!(readers.finish(Duration::from_secs(10)));
         assert!(start.elapsed() < Duration::from_secs(10));
@@ -495,7 +580,7 @@ mod tests {
         )]);
         thread::sleep(Duration::from_millis(300));
 
-        assert!(tree.kill(&mut child));
+        assert!(tree.kill(&mut child).is_ok());
         assert!(
             readers.finish(Duration::from_secs(10)),
             "grandchild ended too"
@@ -518,11 +603,56 @@ mod tests {
         )]);
         thread::sleep(Duration::from_millis(500));
 
-        assert!(untracked.kill(&mut child));
+        assert!(untracked.kill(&mut child).is_ok());
         assert!(
             readers.finish(Duration::from_secs(10)),
             "grandchild ended too"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn taskkill_is_the_system_binary() {
+        let path = taskkill_path().expect("system directory");
+        assert!(path.is_absolute(), "{path:?}");
+        assert!(path.is_file(), "{path:?}");
+        assert!(path
+            .parent()
+            .and_then(|d| d.file_name())
+            .is_some_and(|d| d.eq_ignore_ascii_case("System32")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_taskkill_is_a_failed_tree_kill() {
+        // No such process: taskkill exits nonzero, and that is an error.
+        assert!(kill_tree_by_parent_id(0xFFFF_FFFC).is_err());
+
+        // Without a job, `kill` reports it instead of claiming the tree ended.
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "exit 0"]);
+        let (mut child, tree) = ProcessTree::spawn(&mut cmd, 0).expect("spawn");
+        drop(tree);
+        child.wait().expect("child exits");
+        let untracked = ProcessTree { job: None };
+        let err = untracked
+            .kill(&mut child)
+            .expect_err("taskkill found nothing");
+        assert!(err.to_string().contains("could not end"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unstarted_child_is_ended_with_or_without_a_job() {
+        use std::os::windows::process::CommandExt;
+        for with_job in [false, true] {
+            let mut cmd = sleeping_tree_command();
+            cmd.creation_flags(CREATE_SUSPENDED);
+            let mut child = cmd.spawn().expect("spawn suspended");
+            let job = with_job.then(|| JobHandle::for_child(&child).expect("job"));
+            assert!(end_unstarted(&mut child, job.as_ref()).is_ok());
+            assert!(child.try_wait().expect("status").is_some(), "child ended");
+        }
     }
 
     #[test]
@@ -532,7 +662,7 @@ mod tests {
         let start = Instant::now();
         assert!(!wait_bounded(&mut child, Duration::from_millis(100)));
         assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(tree.kill(&mut child));
+        assert!(tree.kill(&mut child).is_ok());
     }
 
     /// Yields `Interrupted` and `WouldBlock` between chunks, then EOF.

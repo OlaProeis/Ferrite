@@ -205,6 +205,14 @@ fn failed_result(start: Instant, error: String) -> PipelineResult {
     }
 }
 
+/// `message`, plus the kill error when part of the process tree may survive.
+fn with_kill_error(message: String, killed: std::io::Result<()>) -> String {
+    match killed {
+        Ok(()) => message,
+        Err(e) => format!("{message} ({e})"),
+    }
+}
+
 /// Execute a pipeline command in a background thread.
 ///
 /// Returns a handle for cancellation and a receiver for the result.
@@ -308,19 +316,25 @@ pub fn execute_pipeline(
         let exit_code = loop {
             // Check for cancellation
             if cancel_rx.try_recv().is_ok() {
-                tree.kill(&mut child);
+                let killed = tree.kill(&mut child);
                 readers.finish(Duration::ZERO);
-                let _ = result_tx.send(failed_result(start, "Cancelled".to_string()));
+                let _ = result_tx.send(failed_result(
+                    start,
+                    with_kill_error("Cancelled".to_string(), killed),
+                ));
                 return;
             }
 
             // Check for timeout
             if start.elapsed() > timeout {
-                tree.kill(&mut child);
+                let killed = tree.kill(&mut child);
                 readers.finish(Duration::ZERO);
                 let _ = result_tx.send(failed_result(
                     start,
-                    format!("Process timed out after {}ms", max_runtime_ms),
+                    with_kill_error(
+                        format!("Process timed out after {}ms", max_runtime_ms),
+                        killed,
+                    ),
                 ));
                 return;
             }
@@ -330,11 +344,11 @@ pub fn execute_pipeline(
                 Ok(Some(status)) => break status.code(),
                 Ok(None) => thread::sleep(check_interval),
                 Err(e) => {
-                    tree.kill(&mut child);
+                    let killed = tree.kill(&mut child);
                     readers.finish(Duration::ZERO);
                     let _ = result_tx.send(failed_result(
                         start,
-                        format!("Error waiting for process: {}", e),
+                        with_kill_error(format!("Error waiting for process: {}", e), killed),
                     ));
                     return;
                 }

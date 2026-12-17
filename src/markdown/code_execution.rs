@@ -789,13 +789,13 @@ fn wait_child(
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Relaxed))
         {
-            tree.kill(&mut child);
+            kill_tree(&tree, &mut child, handle);
             readers.finish(OUTPUT_DRAIN_GRACE);
             return Err(RunError::Cancelled);
         }
 
         if start.elapsed() > timeout {
-            tree.kill(&mut child);
+            kill_tree(&tree, &mut child, handle);
             readers.finish(OUTPUT_DRAIN_GRACE);
             return Err(RunError::TimedOut);
         }
@@ -810,11 +810,18 @@ fn wait_child(
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
             Err(e) => {
-                tree.kill(&mut child);
+                kill_tree(&tree, &mut child, handle);
                 readers.finish(OUTPUT_DRAIN_GRACE);
                 return Err(RunError::Io(e.to_string()));
             }
         }
+    }
+}
+
+/// Kill the run's process tree; if some of it may survive, say so in stderr.
+fn kill_tree(tree: &ProcessTree, child: &mut std::process::Child, handle: Option<&RunHandle>) {
+    if let Err(e) = tree.kill(child) {
+        push_chunk(handle, format!("\n[Ferrite] {e}\n").as_bytes(), true);
     }
 }
 
