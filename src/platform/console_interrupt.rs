@@ -61,29 +61,32 @@ fn install_inner() {
 
 #[cfg(unix)]
 fn install_inner() {
-    type SignalHandler = extern "C" fn(i32);
+    // `sighandler_t` as an address: `signal` returns `SIG_DFL` (0) or `SIG_ERR`
+    // (-1) as well as real handlers, and a Rust `fn` pointer may never be null.
+    type SignalHandler = usize;
 
     unsafe extern "C" {
         fn signal(sig: i32, handler: SignalHandler) -> SignalHandler;
     }
 
-    unsafe extern "C" fn on_sigint(_signum: i32) {
-        log::debug!("Ctrl+C received in console, ignoring to prevent app exit");
-    }
+    // Does nothing: catching the signal is what keeps the app alive. Unlike
+    // `SIG_IGN`, a caught signal is reset to the default in spawned commands.
+    // No logging here: it may lock or allocate, which a signal handler must not.
+    extern "C" fn on_sigint(_signum: i32) {}
 
     let sig = unix_signal_to_ignore();
-    let prev = unsafe { signal(sig, on_sigint) };
+    let handler: extern "C" fn(i32) = on_sigint;
+    // SAFETY: `signal` from libc; `handler` is a valid `extern "C" fn(i32)`
+    // that only returns.
+    let prev = unsafe { signal(sig, handler as SignalHandler) };
     if is_sig_err(prev) {
         log::debug!("could not install SIGINT ignore handler");
-        return;
     }
-    // Keep `prev` reachable so callers could extend restore logic; today we only install at startup.
-    let _ = prev;
 }
 
 #[cfg(unix)]
-fn is_sig_err(handler: extern "C" fn(i32)) -> bool {
-    handler as usize == usize::MAX
+fn is_sig_err(handler: usize) -> bool {
+    handler == usize::MAX
 }
 
 #[cfg(all(test, windows))]
@@ -106,7 +109,8 @@ mod tests {
 mod tests {
     use super::*;
 
-    type SignalHandler = extern "C" fn(i32);
+    /// `sighandler_t` as an address, as in `install_inner`.
+    type SignalHandler = usize;
 
     unsafe extern "C" {
         fn signal(sig: i32, handler: SignalHandler) -> SignalHandler;
@@ -122,11 +126,14 @@ mod tests {
 
     #[test]
     fn install_can_restore_previous_sigint_handler() {
-        let before = unsafe { signal(SIGINT, probe) };
+        let probe_addr = probe as extern "C" fn(i32) as SignalHandler;
+        // The first `before` is usually `SIG_DFL` (0): fine as an address.
+        let before = unsafe { signal(SIGINT, probe_addr) };
         assert!(!is_sig_err(before));
         ignore_ctrl_c();
         let installed = unsafe { signal(SIGINT, before) };
         assert!(!is_sig_err(installed));
-        let _ = unsafe { signal(SIGINT, installed) };
+        assert_ne!(installed, probe_addr, "ignore_ctrl_c installed its handler");
+        assert_ne!(installed, 0, "not SIG_DFL");
     }
 }
