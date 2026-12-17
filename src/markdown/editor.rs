@@ -970,15 +970,114 @@ fn locked_preview_arrow_scroll_target(
     ((target - current_offset).abs() > 0.5).then_some(target)
 }
 
+/// Scroll offset that brings an arrow-nav target block into view, or `None` to stay put.
+///
+/// `block_top..block_bottom` and `viewport` are in scroll-content coordinates.
+/// A block that already shows at least [`ARROW_NAV_MIN_VISIBLE_PX`] is left where it
+/// is; otherwise its top goes near the top of the view. The offset is clamped to the
+/// real scroll range: egui draws one frame at an out-of-range offset before clamping,
+/// so the old unconditional `top - 8` jumped the page on every Up/Down in a short
+/// document (content above the target vanished for a frame, then snapped back).
+fn arrow_nav_scroll_offset(
+    block_top: f32,
+    block_bottom: f32,
+    viewport: egui::Rect,
+    total_height: f32,
+) -> Option<f32> {
+    let visible_px = block_bottom.min(viewport.max.y) - block_top.max(viewport.min.y);
+    let needed = (block_bottom - block_top).min(ARROW_NAV_MIN_VISIBLE_PX);
+    if visible_px >= needed {
+        return None;
+    }
+    let max_offset = (total_height - viewport.height()).max(0.0);
+    let target = (block_top - 8.0).clamp(0.0, max_offset);
+    ((target - viewport.min.y).abs() > 0.5).then_some(target)
+}
+
+/// How much of a block must show for arrow navigation to leave the scroll alone.
+const ARROW_NAV_MIN_VISIBLE_PX: f32 = 24.0;
+
+/// Pending reveal of the last arrow move's target, scoped to one rendered editor
+/// (`nav_scroll_id` derives from the per-tab editor id), so a tab switch on the
+/// next pass cannot make another document consume it, and to its `source_epoch`,
+/// so a reload or external change drops it with the widget ids it names.
+fn arrow_nav_reveal_key(nav_scroll_id: egui::Id, source_epoch: u64) -> egui::Id {
+    nav_scroll_id.with("arrow_nav_reveal").with(source_epoch)
+}
+
+/// Drop a pending arrow-move reveal: an explicit scroll (Ctrl+Home/End, the nav
+/// buttons, the mouse wheel) wins over it, or it would scroll back next pass.
+fn cancel_arrow_nav_reveal(ui: &Ui, nav_scroll_id: egui::Id, source_epoch: u64) {
+    let key = arrow_nav_reveal_key(nav_scroll_id, source_epoch);
+    ui.memory_mut(|m| m.data.remove::<ArrowNavReveal>(key));
+}
+
+/// Passes after an arrow move during which its target may still be revealed.
+const ARROW_NAV_REVEAL_PASSES: u64 = 5;
+
+/// A pending arrow-move reveal: the target's editor id, the pass of the move, and
+/// whether the move went down (caret on the first row) or up (caret on the last).
+type ArrowNavReveal = (egui::Id, u64, bool);
+
+/// The part of the target's editor that holds the caret after an arrow move: its
+/// first row after ArrowDown, its last row after ArrowUp (one row is about
+/// [`ARROW_NAV_MIN_VISIBLE_PX`] tall). Revealing the whole editor would do nothing
+/// for a block taller than the viewport that already spans both of its edges.
+fn arrow_nav_reveal_rect(editor_rect: egui::Rect, moved_down: bool) -> egui::Rect {
+    let h = editor_rect.height().min(ARROW_NAV_MIN_VISIBLE_PX);
+    if moved_down {
+        egui::Rect::from_min_size(editor_rect.min, egui::vec2(editor_rect.width(), h))
+    } else {
+        egui::Rect::from_min_max(
+            egui::pos2(editor_rect.min.x, editor_rect.max.y - h),
+            editor_rect.max,
+        )
+    }
+}
+
+/// Scroll the caret row of the block activated by the last arrow move into view,
+/// once its editor is drawn.
+///
+/// Uses the widget's real rect, so a list item deep inside a long list is shown
+/// even when its list is already partly visible. `scroll_to_rect` with no align
+/// moves only as far as needed and not at all when the rect is visible, so this
+/// never makes the view jump (#224).
+fn reveal_arrow_nav_target(ui: &mut Ui, nav_scroll_id: egui::Id, source_epoch: u64) {
+    let key = arrow_nav_reveal_key(nav_scroll_id, source_epoch);
+    let Some((id, set_at, moved_down)) = ui.memory(|m| m.data.get_temp::<ArrowNavReveal>(key))
+    else {
+        return;
+    };
+    let pass = ui.ctx().cumulative_pass_nr();
+    if pass <= set_at {
+        return; // the move happened this pass: the editor is not drawn yet
+    }
+    // A block-level scroll is still pending: its rect would be stale.
+    if ui.memory(|m| m.data.get_temp::<f32>(nav_scroll_id).is_some()) {
+        return;
+    }
+    let rect = ui.ctx().read_response(id).map(|r| r.rect);
+    if rect.is_some() || pass > set_at + ARROW_NAV_REVEAL_PASSES {
+        ui.memory_mut(|m| m.data.remove::<ArrowNavReveal>(key));
+    }
+    if let Some(rect) = rect {
+        ui.scroll_to_rect(arrow_nav_reveal_rect(rect, moved_down), None);
+    }
+}
+
 fn apply_pending_arrow_navigation(
     ui: &mut Ui,
     session: &mut RenderedEditSession,
     source: &mut String,
     edit_state: &mut EditState,
     nav_scroll_id: egui::Id,
+    source_epoch: u64,
     culling: Option<&ViewportCullingState>,
     scroll_rect: egui::Rect,
+    viewport: egui::Rect,
 ) {
+    reveal_arrow_nav_target(ui, nav_scroll_id, source_epoch);
+
     if matches!(
         session.active,
         Some(BlockRef::TableCell { .. } | BlockRef::CodeBlock { .. })
@@ -1087,18 +1186,37 @@ fn apply_pending_arrow_navigation(
         target_line
     );
     if let Some(cs) = culling {
-        if let Some(y) =
-            scroll_y_for_source_line(&cs.block_line_ranges, &cs.block_start_y, target_line)
+        if let Some(idx) = cs
+            .block_line_ranges
+            .iter()
+            .position(|&(s, e)| s <= target_line && target_line <= e)
         {
-            let offset = (y - 8.0).max(0.0);
-            ui.memory_mut(|m| {
-                m.data.insert_temp(nav_scroll_id, offset);
-            });
-            ui.ctx().request_repaint();
+            let top = cs.block_start_y.get(idx).copied();
+            let height = cs.block_heights.get(idx).copied().unwrap_or(0.0);
+            if let Some(offset) = top.and_then(|top| {
+                arrow_nav_scroll_offset(top, top + height, viewport, cs.total_height)
+            }) {
+                ui.memory_mut(|m| {
+                    m.data.insert_temp(nav_scroll_id, offset);
+                });
+                ui.ctx().request_repaint();
+            }
         }
     }
 
     remember_arrow_nav_sel(ui, target);
+    // The culling bounds above are per top-level block: for an item of a long
+    // list they span the whole list, so the item itself may still be off-screen.
+    // Once its editor is drawn, `reveal_arrow_nav_target` scrolls it into view.
+    let reveal: ArrowNavReveal = (
+        target.widget_id(ui),
+        ui.ctx().cumulative_pass_nr(),
+        matches!(dir, ArrowNavDir::Down),
+    );
+    ui.memory_mut(|m| {
+        m.data
+            .insert_temp(arrow_nav_reveal_key(nav_scroll_id, source_epoch), reveal);
+    });
 
     seed_session_block_text(session, target, source, edit_state);
     if matches!(
@@ -1707,6 +1825,7 @@ impl<'a> MarkdownEditor<'a> {
             None
         };
         if doc_edge_scroll.is_some() {
+            cancel_arrow_nav_reveal(ui, nav_scroll_id, self.source_epoch);
             ui.input_mut(|i| {
                 i.events.retain(|e| {
                     !matches!(
@@ -1722,6 +1841,36 @@ impl<'a> MarkdownEditor<'a> {
             });
         }
 
+        // Navigation buttons (top-right of the scroll area): Top, Middle, Bottom.
+        // Handled before the scroll area, so a click cancels a pending arrow-move
+        // reveal before `apply_pending_arrow_navigation` can scroll to it. They are
+        // placed from the previous pass's viewport and content height; the target
+        // offset is applied next pass through `nav_scroll_id`.
+        let nav_buttons_rect_id = id.with("nav_buttons_rect");
+        let nav_buttons_at: Option<(egui::Rect, f32)> =
+            ui.memory(|mem| mem.data.get_temp(nav_buttons_rect_id));
+        if let Some((viewport_rect, content_height)) = nav_buttons_at {
+            let is_dark_mode = ui.visuals().dark_mode;
+            // A child that takes no space, so the scroll area keeps its place.
+            let mut nav_ui = ui.new_child(egui::UiBuilder::new().id_salt("rendered_nav_buttons"));
+            let nav_action = render_nav_buttons(&mut nav_ui, viewport_rect, is_dark_mode);
+            if nav_action != NavAction::None {
+                cancel_arrow_nav_reveal(ui, nav_scroll_id, self.source_epoch);
+                let viewport_height = viewport_rect.height();
+                let target_offset = match nav_action {
+                    NavAction::Top => 0.0,
+                    // Center the middle of the document in the viewport
+                    NavAction::Middle => (content_height / 2.0 - viewport_height / 2.0).max(0.0),
+                    NavAction::Bottom => (content_height - viewport_height).max(0.0),
+                    NavAction::None => 0.0, // unreachable
+                };
+                ui.memory_mut(|mem| {
+                    mem.data.insert_temp(nav_scroll_id, target_offset);
+                });
+                ui.ctx().request_repaint();
+            }
+        }
+
         // Render the document in a scroll area
         let mut scroll_area = ScrollArea::vertical()
             .id_salt(id.with("rendered_scroll"))
@@ -1731,6 +1880,7 @@ impl<'a> MarkdownEditor<'a> {
         let scroll_cooldown_id = id.with("rendered_scroll_cooldown");
         let user_scrolling = is_active_scroll_input(ui);
         if user_scrolling {
+            cancel_arrow_nav_reveal(ui, nav_scroll_id, self.source_epoch);
             ui.memory_mut(|mem| {
                 mem.data.insert_temp(scroll_cooldown_id, Instant::now());
             });
@@ -2275,8 +2425,10 @@ impl<'a> MarkdownEditor<'a> {
                             self.content,
                             &mut edit_state,
                             nav_scroll_id,
+                            source_epoch,
                             culling_for_nav,
                             ui.clip_rect(),
+                            viewport,
                         );
                     }
 
@@ -2347,39 +2499,13 @@ impl<'a> MarkdownEditor<'a> {
             }
         }
 
-        // Render navigation buttons overlay (top-left corner of scroll area)
-        // These buttons allow quick jumping to top, middle, or bottom of the document
-        let is_dark_mode = ui.visuals().dark_mode;
-        let nav_action = render_nav_buttons(ui, scroll_output.inner_rect, is_dark_mode);
-
-        // Handle navigation button actions by storing target scroll offset in memory
-        // This will be applied on the next frame
-        if nav_action != NavAction::None {
-            let content_height = scroll_output.content_size.y;
-            let viewport_height = scroll_output.inner_rect.height();
-
-            let target_offset = match nav_action {
-                NavAction::Top => 0.0,
-                NavAction::Middle => {
-                    // Center the middle of the document in the viewport
-                    let middle = content_height / 2.0;
-                    (middle - viewport_height / 2.0).max(0.0)
-                }
-                NavAction::Bottom => {
-                    // Scroll to show the bottom of the document
-                    (content_height - viewport_height).max(0.0)
-                }
-                NavAction::None => 0.0, // unreachable
-            };
-
-            // Store the target offset in egui memory for the next frame
-            ui.memory_mut(|mem| {
-                mem.data.insert_temp(nav_scroll_id, target_offset);
-            });
-
-            // Request repaint to apply the scroll on the next frame
-            ui.ctx().request_repaint();
-        }
+        // Where the nav buttons go next pass (see their handling before the scroll area).
+        ui.memory_mut(|mem| {
+            mem.data.insert_temp(
+                nav_buttons_rect_id,
+                (scroll_output.inner_rect, scroll_output.content_size.y),
+            );
+        });
 
         // Apply any pending structural edits
         let mut structural_changed = false;
@@ -3003,11 +3129,27 @@ fn ast_end_line_for_session_block(
         .find(|n| n.start_line == line)
         .map(|n| n.end_line)
         .or_else(|| {
-            cache::get_or_parse(source)
-                .ok()
-                .and_then(|doc| find_block_node_for_ref(&doc.root, block, line).map(|n| n.end_line))
+            cache::get_or_parse(source).ok().and_then(|doc| {
+                find_block_node_for_ref(&doc.root, block, line)
+                    .map(|n| session_block_node_end_line(n, block, line))
+            })
         })
         .unwrap_or(line)
+}
+
+/// Last source line of `node` that a commit of `block` may replace.
+///
+/// For a list item only a paragraph's span is item text: a container fallback node
+/// (item or list) also covers nested lists, so its span stops at the marker line.
+fn session_block_node_end_line(node: &MarkdownNode, block: BlockRef, line: usize) -> usize {
+    match block {
+        BlockRef::ListItem { .. } | BlockRef::FormattedListItem { .. }
+            if !matches!(node.node_type, MarkdownNodeType::Paragraph) =>
+        {
+            line
+        }
+        _ => node.end_line,
+    }
 }
 
 fn mark_line_modified(edit_state: &mut EditState, line: usize) {
@@ -3106,7 +3248,7 @@ fn write_session_block_to_source(
             // all back (joining them here dropped every continuation line).
             let text = list_item_commit_text(&state.text);
             let end_line = session_block_source_end_line(source, block, line, state, edit_state);
-            let rows = update_source_range(source, line, end_line, &text);
+            let rows = update_list_item_source_range(source, line, end_line, &text);
             note_block_written(state, edit_state, line, rows);
         }
         BlockRef::TableCell { table_line, .. } => {
@@ -3150,12 +3292,10 @@ fn rendered_caret_source_position(
     block_text: &str,
     caret_char_index: usize,
 ) -> Option<(usize, usize)> {
-    let is_heading = match block {
-        BlockRef::Heading { .. } => true,
-        BlockRef::Paragraph { .. }
-        | BlockRef::ListItem { .. }
-        | BlockRef::FormattedParagraph { .. }
-        | BlockRef::FormattedListItem { .. } => false,
+    let (is_heading, is_list_item) = match block {
+        BlockRef::Heading { .. } => (true, false),
+        BlockRef::Paragraph { .. } | BlockRef::FormattedParagraph { .. } => (false, false),
+        BlockRef::ListItem { .. } | BlockRef::FormattedListItem { .. } => (false, true),
         BlockRef::TableCell { .. } | BlockRef::CodeBlock { .. } => return None,
     };
     // `BlockRef` lines are 1-indexed; the status bar position is 0-indexed.
@@ -3182,7 +3322,11 @@ fn rendered_caret_source_position(
                 // Continuation rows omit their indent and quote markers, nothing else.
                 return continuation_indent(source_line).chars().count();
             }
-            let (prefix, content) = split_container_prefix(source_line);
+            let (prefix, content) = if is_list_item {
+                split_list_item_prefix(source_line)
+            } else {
+                split_container_prefix(source_line)
+            };
             let marker_chars = if is_heading && row == 0 {
                 let after_marker = content.trim_start().trim_start_matches('#').trim_start();
                 content.chars().count() - after_marker.chars().count()
@@ -3289,21 +3433,23 @@ fn seed_edit_state_for_active_block(
     let Some(node) = find_block_node_for_ref(&doc.root, block, line) else {
         return;
     };
-    let text = match block {
-        BlockRef::Heading { .. } => crate::markdown::parser::heading_plain_text(node),
+    let (text, end_line) = match block {
+        BlockRef::Heading { .. } => (
+            crate::markdown::parser::heading_plain_text(node),
+            node.end_line,
+        ),
         BlockRef::ListItem { .. } | BlockRef::FormattedListItem { .. } => {
-            // Only a paragraph's span is item text; a container fallback node
-            // (item / list) also covers nested lists.
-            let end = if matches!(node.node_type, MarkdownNodeType::Paragraph) {
-                node.end_line
-            } else {
-                line
-            };
-            extract_list_item_content(source, line, end)
+            // The registered span is the range a commit replaces, so it must not
+            // cover nested lists either.
+            let end = session_block_node_end_line(node, block, line);
+            (extract_list_item_content(source, line, end), end)
         }
-        _ => extract_paragraph_content(source, node.start_line, node.end_line),
+        _ => (
+            extract_paragraph_content(source, node.start_line, node.end_line),
+            node.end_line,
+        ),
     };
-    edit_state.add_node(text, node.start_line, node.end_line);
+    edit_state.add_node(text, node.start_line, end_line);
 }
 
 /// Commit session buffers and widget-backed table/code edits into `tab.content`.
@@ -5729,11 +5875,15 @@ fn render_list_item_with_structural_keys(
                 .map(|c| c.text_content())
                 .collect::<Vec<_>>()
                 .join("");
-            if !text.is_empty() {
+            // Blank items (`- `) still get an empty editable block, matching
+            // `collect_navigable_blocks`, so they can be clicked and arrowed into.
+            if !text.is_empty() || crate::markdown::rendered_arrow_nav::list_item_is_blank(node) {
+                // Without a paragraph only the marker line is item text; `node.end_line`
+                // spans nested lists too, and a commit replaces the registered span.
                 Some((
-                    edit_state.add_node(text.clone(), node.start_line, node.end_line),
+                    edit_state.add_node(text.clone(), node.start_line, node.start_line),
                     node.start_line,
-                    node.end_line,
+                    node.start_line,
                 ))
             } else {
                 None
@@ -7723,6 +7873,17 @@ fn with_container_prefix(prefix: &str, line: &str) -> String {
 /// markers, since such a line may begin with text that looks like a list marker.
 /// `update_source_range` re-attaches both on commit.
 fn extract_list_item_content(source: &str, start_line: usize, end_line: usize) -> String {
+    extract_block_rows(source, start_line, end_line, split_list_item_prefix)
+}
+
+/// Source rows `start_line..=end_line` without their container prefixes: `split`
+/// strips the first row's, continuation rows lose their indent and quote markers.
+fn extract_block_rows(
+    source: &str,
+    start_line: usize,
+    end_line: usize,
+    split: fn(&str) -> (&str, &str),
+) -> String {
     let lines = LineEnding::split_lines(source);
     if start_line == 0 || start_line > lines.len() {
         return String::new();
@@ -7733,7 +7894,7 @@ fn extract_list_item_content(source: &str, start_line: usize, end_line: usize) -
         .enumerate()
         .map(|(row, line)| {
             if row == 0 {
-                extract_line_prefix(line).1
+                split(line).1
             } else {
                 &line[continuation_indent(line).len()..]
             }
@@ -7808,7 +7969,7 @@ fn list_item_commit_text(text: &str) -> String {
 /// Extract raw paragraph content from source lines (1-indexed inclusive), with the
 /// same row rules as `extract_list_item_content`.
 fn extract_paragraph_content(source: &str, start_line: usize, end_line: usize) -> String {
-    let raw = extract_list_item_content(source, start_line, end_line);
+    let raw = extract_block_rows(source, start_line, end_line, split_container_prefix);
     // Paragraphs inside a one-line aligned `<div>` share the wrapper's source
     // line; return inner markdown, not the HTML wrapper (ISS-33).
     if start_line == end_line {
@@ -7917,11 +8078,15 @@ fn render_list_item(
                 .map(|c| c.text_content())
                 .collect::<Vec<_>>()
                 .join("");
-            if !text.is_empty() {
+            // Blank items (`- `) still get an empty editable block, matching
+            // `collect_navigable_blocks`, so they can be clicked and arrowed into.
+            if !text.is_empty() || crate::markdown::rendered_arrow_nav::list_item_is_blank(node) {
+                // Without a paragraph only the marker line is item text; `node.end_line`
+                // spans nested lists too, and a commit replaces the registered span.
                 Some((
-                    edit_state.add_node(text.clone(), node.start_line, node.end_line),
+                    edit_state.add_node(text.clone(), node.start_line, node.start_line),
                     node.start_line,
-                    node.end_line,
+                    node.start_line,
                 ))
             } else {
                 None
@@ -9586,7 +9751,10 @@ fn quote_and_indent_len(line: &str) -> usize {
 
 /// Match an optional list/task/ordered marker, including leading indent on `line`.
 /// Returns `(prefix_byte_len, content)`.
-fn match_list_marker(line: &str) -> Option<(usize, &str)> {
+///
+/// `allow_bare` also matches a marker with nothing after it; only a line already
+/// known to be a list item's marker line may pass it (a paragraph can read `1.`).
+fn match_list_marker(line: &str, allow_bare: bool) -> Option<(usize, &str)> {
     let trimmed = line.trim_start();
     let indent_len = line.len() - trimmed.len();
 
@@ -9602,14 +9770,11 @@ fn match_list_marker(line: &str) -> Option<(usize, &str)> {
     if let Some(found) = try_marker("- [ ] ") {
         return Some(found);
     }
-    if let Some(found) = try_marker("- ") {
-        return Some(found);
-    }
-    if let Some(found) = try_marker("* ") {
-        return Some(found);
-    }
-    if let Some(found) = try_marker("+ ") {
-        return Some(found);
+    // A tab separates the marker from the content too (`-\t`), and stays in the prefix.
+    for marker in ["- ", "* ", "+ ", "-\t", "*\t", "+\t"] {
+        if let Some(found) = try_marker(marker) {
+            return Some(found);
+        }
     }
 
     let chars: Vec<char> = trimmed.chars().collect();
@@ -9621,7 +9786,7 @@ fn match_list_marker(line: &str) -> Option<(usize, &str)> {
         && i < chars.len()
         && (chars[i] == '.' || chars[i] == ')')
         && i + 1 < chars.len()
-        && chars[i + 1] == ' '
+        && (chars[i + 1] == ' ' || chars[i + 1] == '\t')
     {
         let marker_bytes: usize = trimmed.chars().take(i + 2).map(|c| c.len_utf8()).sum();
         let prefix_len = indent_len + marker_bytes;
@@ -9629,7 +9794,26 @@ fn match_list_marker(line: &str) -> Option<(usize, &str)> {
             return Some((prefix_len, &line[prefix_len..]));
         }
     }
+
+    // A marker with nothing after it (`-`, `*`, `+`, `1.`, `1)`) is an empty
+    // item; `update_source_range` adds the space when text is typed into it.
+    if allow_bare && is_bare_list_marker(trimmed) {
+        return Some((line.len(), ""));
+    }
     None
+}
+
+/// True for a list marker with no trailing space or content: `-`, `*`, `+`, `1.`, `1)`.
+fn is_bare_list_marker(s: &str) -> bool {
+    match s {
+        "-" | "*" | "+" => true,
+        _ => {
+            let digits = s.trim_end_matches(['.', ')']);
+            s.len() == digits.len() + 1
+                && (1..=9).contains(&digits.len())
+                && digits.bytes().all(|b| b.is_ascii_digit())
+        }
+    }
 }
 
 /// Split a source line into `(indent + '>' markers + optional list marker, content)`.
@@ -9638,11 +9822,21 @@ fn match_list_marker(line: &str) -> Option<(usize, &str)> {
 /// its list item, so it must not be editable text (deleting it would move the block
 /// out of the item) and has to be written back with the block.
 fn split_container_prefix(line: &str) -> (&str, &str) {
+    split_prefix(line, false)
+}
+
+/// [`split_container_prefix`] for a list item's marker line: a bare marker (`-`,
+/// `1.`) is the whole prefix of an empty item there.
+fn split_list_item_prefix(line: &str) -> (&str, &str) {
+    split_prefix(line, true)
+}
+
+fn split_prefix(line: &str, allow_bare_marker: bool) -> (&str, &str) {
     let quote_end = quote_and_indent_len(line);
     let saw_quote = line.as_bytes()[..quote_end].contains(&b'>');
     let list_from = if saw_quote { quote_end } else { 0 };
 
-    if let Some((marker_len, content)) = match_list_marker(&line[list_from..]) {
+    if let Some((marker_len, content)) = match_list_marker(&line[list_from..], allow_bare_marker) {
         let prefix_end = list_from + marker_len;
         return (&line[..prefix_end], content);
     }
@@ -9652,6 +9846,7 @@ fn split_container_prefix(line: &str) -> (&str, &str) {
 
 /// Extract the prefix from a markdown line (list marker, indentation, quotes).
 /// Returns the prefix and the content separately.
+#[cfg(test)]
 fn extract_line_prefix(line: &str) -> (&str, &str) {
     split_container_prefix(line)
 }
@@ -9686,6 +9881,38 @@ fn update_source_range(
     end_line: usize,
     new_content: &str,
 ) -> usize {
+    replace_source_rows(
+        source,
+        start_line,
+        end_line,
+        new_content,
+        split_container_prefix,
+    )
+}
+
+/// [`update_source_range`] for a list item, whose first line may be a bare marker.
+fn update_list_item_source_range(
+    source: &mut String,
+    start_line: usize,
+    end_line: usize,
+    new_content: &str,
+) -> usize {
+    replace_source_rows(
+        source,
+        start_line,
+        end_line,
+        new_content,
+        split_list_item_prefix,
+    )
+}
+
+fn replace_source_rows(
+    source: &mut String,
+    start_line: usize,
+    end_line: usize,
+    new_content: &str,
+    split: fn(&str) -> (&str, &str),
+) -> usize {
     let ending = LineEnding::detect_from_content(source);
     let lines = LineEnding::split_lines(source);
     if start_line == 0 {
@@ -9705,7 +9932,7 @@ fn update_source_range(
 
     // Prefix from the original first line when it exists (preserve list/quote markers).
     let original_first_line = lines.get(start_line.saturating_sub(1)).unwrap_or(&"");
-    let (prefix, _) = split_container_prefix(original_first_line);
+    let (prefix, _) = split(original_first_line);
 
     // The new content - first line gets the original prefix
     let content_lines: Vec<&str> = new_content.lines().collect();
@@ -9719,8 +9946,15 @@ fn update_source_range(
         if let Some(indent) = original_indent {
             new_lines.push(format!("{}{}", indent, content_line));
         } else if idx == 0 && !prefix.is_empty() {
-            // First line: preserve the original prefix
-            new_lines.push(format!("{}{}", prefix, content_line));
+            // First line: preserve the original prefix. A bare marker (`-`, `1.`)
+            // needs a space before text, or `-x` would no longer be a list item.
+            let marker = prefix.trim_start_matches(|c: char| c == '>' || c.is_whitespace());
+            let sep = if !content_line.is_empty() && is_bare_list_marker(marker) {
+                " "
+            } else {
+                ""
+            };
+            new_lines.push(format!("{}{}{}", prefix, sep, content_line));
         } else if idx > 0 && !prefix.is_empty() {
             // Continuation: reuse quote markers (not only indent); hang list markers.
             new_lines.push(format!("{}{}", continuation_prefix(prefix), content_line));
@@ -11817,6 +12051,302 @@ mod tests {
             seed_mutate_commit("- item", BlockRef::ListItem { line: 1, item: 0 });
         assert_eq!(seeded, "item");
         assert_eq!(committed, "- itemx");
+    }
+
+    fn view(top: f32, height: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(0.0, top), egui::vec2(800.0, height))
+    }
+
+    #[test]
+    fn arrow_nav_scroll_stays_put_when_target_visible() {
+        // Short document that fits the view (the flicker case): never scroll.
+        assert_eq!(
+            arrow_nav_scroll_offset(400.0, 420.0, view(0.0, 900.0), 700.0),
+            None
+        );
+        // Long document, target on screen.
+        assert_eq!(
+            arrow_nav_scroll_offset(1200.0, 1220.0, view(1000.0, 600.0), 5000.0),
+            None
+        );
+        // Tall block (long list) that covers the whole view: still visible, stay.
+        assert_eq!(
+            arrow_nav_scroll_offset(500.0, 3000.0, view(1000.0, 600.0), 5000.0),
+            None
+        );
+    }
+
+    #[test]
+    fn arrow_nav_reveal_is_scoped_by_epoch_and_cancelled_by_explicit_scrolls() {
+        let ctx = egui::Context::default();
+        let nav = egui::Id::new("reveal_scope_nav");
+        let reveal: ArrowNavReveal = (egui::Id::new("target"), 0, true);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show_inside(ctx, |ui| {
+                ui.memory_mut(|m| m.data.insert_temp(arrow_nav_reveal_key(nav, 1), reveal));
+                assert_ne!(arrow_nav_reveal_key(nav, 1), arrow_nav_reveal_key(nav, 2));
+
+                // Another epoch's cancel leaves it; this epoch's (Ctrl+Home/End,
+                // nav buttons, wheel) removes it.
+                cancel_arrow_nav_reveal(ui, nav, 2);
+                assert!(ui
+                    .memory(|m| m
+                        .data
+                        .get_temp::<ArrowNavReveal>(arrow_nav_reveal_key(nav, 1)))
+                    .is_some());
+                cancel_arrow_nav_reveal(ui, nav, 1);
+                assert!(ui
+                    .memory(|m| m
+                        .data
+                        .get_temp::<ArrowNavReveal>(arrow_nav_reveal_key(nav, 1)))
+                    .is_none());
+            });
+        });
+    }
+
+    #[test]
+    fn nav_button_click_cancels_the_arrow_reveal_before_it_scrolls() {
+        // Through `MarkdownEditor`: an arrow-move reveal is pending for a widget far
+        // below the view, and the same pass clicks the Top button. The click must
+        // drop the reveal before `apply_pending_arrow_navigation` scrolls to it, so
+        // the view stays at the top on that pass and after it.
+        let ctx = egui::Context::default();
+        crate::fonts::setup_fonts_lazy(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let editor_id = egui::Id::new("nav_button_reveal_test");
+        let nav = editor_id.with("nav_scroll_target");
+        let target = egui::Id::new("nav_button_reveal_target");
+        let mut content: String = (0..200).map(|i| format!("Paragraph {i}\n\n")).collect();
+
+        let mut run_frame = |events: Vec<egui::Event>, reveal: bool| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show_inside(ctx, |ui| {
+                        // The reveal's target: a widget far below the view.
+                        let far = egui::Rect::from_min_size(
+                            egui::pos2(10.0, 5000.0),
+                            egui::vec2(100.0, 20.0),
+                        );
+                        let _ = ui.interact(far, target, egui::Sense::hover());
+                        if reveal {
+                            let pending: ArrowNavReveal = (target, 0, true);
+                            ui.memory_mut(|m| {
+                                m.data.insert_temp(arrow_nav_reveal_key(nav, 0), pending)
+                            });
+                        }
+                        let _ = MarkdownEditor::new(&mut content)
+                            .mode(EditorMode::Rendered)
+                            .font_size(14.0)
+                            .id(editor_id)
+                            .show(ui);
+                    });
+                },
+            );
+            painted_galleys(&output)
+        };
+        let first_para_y = |painted: &[(egui::Pos2, String)]| {
+            painted
+                .iter()
+                .find(|(_, text)| text == "Paragraph 0")
+                .map(|(pos, _)| pos.y)
+        };
+
+        let mut painted = Vec::new();
+        for _ in 0..3 {
+            painted = run_frame(Vec::new(), false);
+        }
+        let top_y = first_para_y(&painted).expect("first paragraph painted at the top");
+
+        // Hover the top-right corner so the buttons are drawn, then find Top.
+        let near_buttons = egui::pos2(screen.max.x - 30.0, screen.min.y + 30.0);
+        let mut top_button = None;
+        for _ in 0..2 {
+            painted = run_frame(vec![egui::Event::PointerMoved(near_buttons)], false);
+            top_button = painted
+                .iter()
+                .find(|(_, text)| text == crate::ui::phosphor_icons::CARET_UP)
+                .map(|(pos, _)| *pos + egui::vec2(3.0, 3.0));
+        }
+        let top_button = top_button.expect("Top nav button drawn");
+
+        let button = |pressed| egui::Event::PointerButton {
+            pos: top_button,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let click = vec![
+            egui::Event::PointerMoved(top_button),
+            button(true),
+            button(false),
+        ];
+        assert_eq!(first_para_y(&run_frame(click, true)), Some(top_y));
+        assert!(
+            ctx.data(|d| d.get_temp::<ArrowNavReveal>(arrow_nav_reveal_key(nav, 0)))
+                .is_none(),
+            "the Top click must drop the pending reveal"
+        );
+        for _ in 0..10 {
+            assert_eq!(
+                first_para_y(&run_frame(Vec::new(), false)),
+                Some(top_y),
+                "the view must not move toward the dropped reveal's target"
+            );
+        }
+    }
+
+    #[test]
+    fn arrow_nav_reveal_rect_is_the_caret_row() {
+        // A paragraph taller than the viewport: reveal the row holding the caret,
+        // not the whole editor (which already spans the viewport and would not scroll).
+        let editor = egui::Rect::from_min_max(egui::pos2(0.0, 100.0), egui::pos2(500.0, 3000.0));
+        let down = arrow_nav_reveal_rect(editor, true);
+        assert_eq!(
+            (down.top(), down.bottom()),
+            (100.0, 100.0 + ARROW_NAV_MIN_VISIBLE_PX)
+        );
+        let up = arrow_nav_reveal_rect(editor, false);
+        assert_eq!(
+            (up.top(), up.bottom()),
+            (3000.0 - ARROW_NAV_MIN_VISIBLE_PX, 3000.0)
+        );
+        // A one-row editor is revealed whole.
+        let small = egui::Rect::from_min_max(egui::pos2(0.0, 10.0), egui::pos2(500.0, 20.0));
+        assert_eq!(arrow_nav_reveal_rect(small, true), small);
+        assert_eq!(arrow_nav_reveal_rect(small, false), small);
+    }
+
+    #[test]
+    fn arrow_nav_scroll_brings_offscreen_target_into_range() {
+        // Below the view: its top goes near the top of the view.
+        assert_eq!(
+            arrow_nav_scroll_offset(2000.0, 2020.0, view(1000.0, 600.0), 5000.0),
+            Some(1992.0)
+        );
+        // Above the view.
+        assert_eq!(
+            arrow_nav_scroll_offset(100.0, 120.0, view(1000.0, 600.0), 5000.0),
+            Some(92.0)
+        );
+        // Near the end: clamped to the max offset, never past the content.
+        assert_eq!(
+            arrow_nav_scroll_offset(4900.0, 4920.0, view(1000.0, 600.0), 5000.0),
+            Some(4400.0)
+        );
+        // Barely peeking in at the bottom edge counts as not visible.
+        assert_eq!(
+            arrow_nav_scroll_offset(1595.0, 1615.0, view(1000.0, 600.0), 5000.0),
+            Some(1587.0)
+        );
+    }
+
+    #[test]
+    fn roundtrip_blank_list_item_keeps_marker() {
+        use crate::markdown::rendered_session::BlockRef;
+
+        // `- ` with no content: typing into it must write after the marker.
+        let (_seeded, committed) = seed_mutate_commit(
+            "- a\n\n- \n\n- b\n",
+            BlockRef::ListItem { line: 3, item: 1 },
+        );
+        assert_eq!(committed, "- a\n\n- x\n\n- b\n");
+    }
+
+    #[test]
+    fn roundtrip_blank_list_item_keeps_nested_list() {
+        use crate::markdown::rendered_session::BlockRef;
+
+        // Only the marker line is edited; the nested list below it is untouched.
+        let (_seeded, committed) =
+            seed_mutate_commit("- \n  - child\n", BlockRef::ListItem { line: 1, item: 0 });
+        assert_eq!(committed, "- x\n  - child\n");
+    }
+
+    #[test]
+    fn roundtrip_bare_marker_list_item_keeps_marker() {
+        use crate::markdown::rendered_session::BlockRef;
+
+        // `-` / `1.` with nothing after (no trailing space) is an empty item too.
+        for (src, block, want) in [
+            (
+                "-\n- next\n",
+                BlockRef::ListItem { line: 1, item: 0 },
+                "- x\n- next\n",
+            ),
+            ("*\n", BlockRef::ListItem { line: 1, item: 0 }, "* x\n"),
+            (
+                "1.\n2. b\n",
+                BlockRef::ListItem { line: 1, item: 0 },
+                "1. x\n2. b\n",
+            ),
+            ("  -\n", BlockRef::ListItem { line: 1, item: 0 }, "  - x\n"),
+            // A tab after the marker is a separator and is kept.
+            (
+                "-\t\n- next\n",
+                BlockRef::ListItem { line: 1, item: 0 },
+                "-\tx\n- next\n",
+            ),
+            ("1.\t\n", BlockRef::ListItem { line: 1, item: 0 }, "1.\tx\n"),
+        ] {
+            let (seeded, committed) = seed_mutate_commit(src, block);
+            assert_eq!(seeded, "", "seed for {src:?}");
+            assert_eq!(committed, want, "commit for {src:?}");
+        }
+    }
+
+    #[test]
+    fn bare_marker_text_outside_a_list_item_is_content() {
+        // Only a list item's marker line has a bare-marker prefix; elsewhere `1.`
+        // or `-` is text and must load and commit as such.
+        for text in ["1.", "2)", "-", "+"] {
+            assert_eq!(split_container_prefix(text), ("", text));
+            assert_eq!(split_list_item_prefix(text), (text, ""));
+            assert_eq!(extract_paragraph_content(text, 1, 1), text);
+            assert_eq!(extract_list_item_content(text, 1, 1), "");
+
+            let mut source = format!("{text}\n");
+            update_source_range(&mut source, 1, 1, &format!("{text}x"));
+            assert_eq!(source, format!("{text}x\n"), "paragraph {text:?}");
+
+            let mut source = format!("{text}\n");
+            update_list_item_source_range(&mut source, 1, 1, "x");
+            assert_eq!(source, format!("{text} x\n"), "list item {text:?}");
+        }
+        // Quoted and indented lines too.
+        assert_eq!(split_container_prefix("> 1."), ("> ", "1."));
+        assert_eq!(split_list_item_prefix("> 1."), ("> 1.", ""));
+        assert_eq!(
+            extract_paragraph_content("- a\n\n  1.\n", 3, 3),
+            "1.",
+            "indented paragraph row"
+        );
+    }
+
+    #[test]
+    fn culled_blank_item_commit_keeps_its_nested_list() {
+        use crate::markdown::rendered_session::{BlockEditState, BlockRef};
+
+        // The item was not drawn this frame, so no edit node is registered and the
+        // commit resolves its span from the AST: the item node spans the nested
+        // list, which must stay below the marker line.
+        for src in ["- \n  - child\n", "-\n  - child\n"] {
+            let ctx = egui::Context::default();
+            let block = BlockRef::ListItem { line: 1, item: 0 };
+            let mut source = src.to_string();
+            let mut edit_state = EditState::new();
+            let mut state = BlockEditState {
+                text: "x".to_string(),
+                dirty: true,
+                ..Default::default()
+            };
+            write_session_block_to_source(&ctx, block, &mut state, &mut source, &mut edit_state);
+            assert_eq!(source, "- x\n  - child\n", "commit for {src:?}");
+        }
     }
 
     /// A task item hard-wrapped over several source lines with a hanging indent
