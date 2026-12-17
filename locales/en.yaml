@@ -911,6 +911,7 @@ widgets:
     run_insert_output: "Insert as block"
     run_insert_output_tooltip: "Insert the captured output as a fenced ```output block in the source"
     run_stderr_heading: "stderr"
+    run_output_truncated: "Output truncated: only the first %{limit} MiB of each stream is kept."
     run_interpreter_not_found: "Interpreter '%{program}' not found."
     run_interpreter_spawn_failed: "Failed to spawn %{program}: %{error}"
     run_posix_shell_missing_windows: "No POSIX shell found for this block. Install Git Bash or WSL, or change the fence to powershell/pwsh/cmd."

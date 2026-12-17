@@ -4726,8 +4726,10 @@ impl<'a> EditableCodeBlock<'a> {
         let run_snapshot: Option<RunSnapshot> = run_handle.as_ref().and_then(|h| {
             h.lock().ok().map(|s| RunSnapshot {
                 status: s.status.clone(),
-                stdout: s.stdout.clone(),
-                stderr: s.stderr.clone(),
+                // `Arc` clones: the buffers are shared, not copied (#209).
+                stdout: Arc::clone(&s.stdout),
+                stderr: Arc::clone(&s.stderr),
+                output_truncated: s.stdout_truncated || s.stderr_truncated,
                 elapsed: s.elapsed(),
                 timeout_secs: s.timeout_secs,
                 cancel_requested: s.cancel_requested(),
@@ -5065,8 +5067,10 @@ impl<'a> EditableCodeBlock<'a> {
 /// rendering. Cloning a frozen view keeps the lock contention minimal.
 struct RunSnapshot {
     status: RunStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    stdout: Arc<Vec<u8>>,
+    stderr: Arc<Vec<u8>>,
+    /// Some output went past [`code_exec_mod::MAX_RUN_OUTPUT_BYTES`] and was dropped.
+    output_truncated: bool,
     elapsed: Duration,
     /// Configured timeout, surfaced from `RunState.timeout_secs` so the panel
     /// can render `Timed out after Ns` without re-reading settings.
@@ -5296,6 +5300,23 @@ fn render_run_output_panel(
                                     theme.foreground,
                                     theme.background,
                                     &theme.ansi_colors,
+                                );
+                            }
+
+                            if snap.output_truncated {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        t!(
+                                            "widgets.code_block.run_output_truncated",
+                                            limit =
+                                                code_exec_mod::MAX_RUN_OUTPUT_BYTES / (1024 * 1024)
+                                        )
+                                        .to_string(),
+                                    )
+                                    .color(muted)
+                                    .small()
+                                    .italics(),
                                 );
                             }
                         });
