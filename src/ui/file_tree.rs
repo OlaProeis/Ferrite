@@ -49,6 +49,9 @@ pub struct FileTreeOutput {
     /// Directory that needs its children loaded (lazy loading)
     pub needs_loading: Option<PathBuf>,
 
+    /// Active file whose row was hidden behind a collapsed or unloaded folder.
+    pub reveal_file: Option<PathBuf>,
+
     /// Whether close button was clicked
     pub close_requested: bool,
 
@@ -84,6 +87,8 @@ pub struct FileTreePanel {
     width: f32,
     /// Whether we're currently resizing
     is_resizing: bool,
+    /// Last workspace and file considered, including unsuccessful reveals.
+    last_active: Option<(PathBuf, PathBuf)>,
 }
 
 impl Default for FileTreePanel {
@@ -98,6 +103,7 @@ impl FileTreePanel {
         Self {
             width: DEFAULT_PANEL_WIDTH,
             is_resizing: false,
+            last_active: None,
         }
     }
 
@@ -115,6 +121,27 @@ impl FileTreePanel {
     /// Get the current panel width.
     pub fn width(&self) -> f32 {
         self.width
+    }
+
+    /// Reconsider the active row after expanding its ancestors or closing the workspace.
+    pub fn reset_active_file(&mut self) {
+        self.last_active = None;
+    }
+
+    fn changed_active_file(&mut self, root: &Path, active: Option<&Path>) -> Option<PathBuf> {
+        let Some(path) = active.filter(|path| path.starts_with(root)) else {
+            self.reset_active_file();
+            return None;
+        };
+        if self
+            .last_active
+            .as_ref()
+            .is_some_and(|(prev_root, prev_path)| prev_root == root && prev_path == path)
+        {
+            return None;
+        }
+        self.last_active = Some((root.to_owned(), path.to_owned()));
+        Some(path.to_owned())
     }
 
     /// Render the file tree panel and return any output.
@@ -138,6 +165,11 @@ impl FileTreePanel {
         ui_accent: Color32,
     ) -> FileTreeOutput {
         let mut output = FileTreeOutput::default();
+        // Document windows share this panel. Background tabs still get highlighted,
+        // but must not change the focused window's reveal or undo a manual collapse.
+        if ui.input(|input| input.focused) {
+            output.reveal_file = self.changed_active_file(&file_tree.path, active_tab_path);
+        }
 
         // Panel colors
         let panel_bg = if is_dark {
@@ -206,6 +238,8 @@ impl FileTreePanel {
 
                 // Scrollable tree area
                 egui::ScrollArea::vertical()
+                    // A rapid tab switch must not leave an old scroll animation running.
+                    .animated(false)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.add_space(4.0);
@@ -297,6 +331,10 @@ impl FileTreePanel {
 
         // Paint row background (active takes precedence over hover)
         if is_active {
+            // Consume the request while drawing. Only hidden rows need tree changes.
+            if output.reveal_file.take().is_some() {
+                row_response.scroll_to_me(None);
+            }
             ui.painter()
                 .rect_filled(row_rect, egui::CornerRadius::same(3), active_bg);
         } else if row_response.hovered() {
@@ -723,6 +761,100 @@ fn is_active_file_row(active_tab_path: Option<&Path>, node_path: &Path, is_dir: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn panel_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let plain = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("Inter-Bold".into()), plain.clone());
+        fonts.families.insert(phosphor_font(12.0).family, plain);
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
+    #[test]
+    fn active_row_scrolls_into_view_when_switching_tabs() {
+        let ctx = panel_context();
+
+        let root = PathBuf::from("workspace");
+        let children = (0..30)
+            .map(|i| {
+                let name = format!("file-{i}.md");
+                FileTreeNode::file(name.clone(), root.join(name))
+            })
+            .collect();
+        let mut tree = FileTreeNode::directory("workspace".into(), root, children);
+        tree.is_expanded = true;
+        let mut panel = FileTreePanel::new();
+        let mut visible = |name: &str| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 180.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                panel.show(
+                    ui,
+                    &tree,
+                    "workspace",
+                    true,
+                    None,
+                    Some(&tree.path.join(name)),
+                    Color32::BLUE,
+                );
+            });
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == name && shape.clip_rect.contains(text.pos))
+            })
+        };
+
+        // egui applies a scroll request to the following frame.
+        visible("file-0.md");
+        assert!(visible("file-0.md"));
+        assert!(!visible("file-29.md"));
+        assert!(visible("file-29.md"));
+        assert!(!visible("file-0.md"));
+        assert!(visible("file-0.md"));
+    }
+
+    #[test]
+    fn background_tabs_do_not_undo_a_manual_collapse() {
+        let ctx = panel_context();
+        let mut panel = FileTreePanel::new();
+        let root = PathBuf::from("workspace");
+        let file = root.join("notes/a.md");
+        let other = root.join("notes/b.md");
+        let tree = FileTreeNode::directory_not_loaded("workspace".into(), root);
+        let mut request = |focused, active: Option<&Path>| {
+            let input = egui::RawInput {
+                focused,
+                ..Default::default()
+            };
+            let mut reveal = None;
+            let _ = ctx.run_ui(input, |ui| {
+                reveal = panel
+                    .show(ui, &tree, "workspace", true, None, active, Color32::BLUE)
+                    .reveal_file;
+            });
+            reveal
+        };
+
+        let active = Some(file.as_path());
+        assert_eq!(request(true, active).as_deref(), active);
+        for background in [Some(other.as_path()), None] {
+            assert_eq!(request(false, background), None);
+            assert_eq!(request(true, active), None);
+        }
+        assert_eq!(request(true, None), None);
+        assert_eq!(request(true, active).as_deref(), active);
+        assert_eq!(request(true, Some(Path::new("other/a.md"))), None);
+        assert_eq!(request(true, active).as_deref(), active);
+    }
 
     #[test]
     fn test_file_tree_panel_new() {

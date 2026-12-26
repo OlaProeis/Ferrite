@@ -2127,6 +2127,7 @@ impl FerriteApp {
         let mut file_tree_file_clicked: Option<std::path::PathBuf> = None;
         let mut file_tree_path_toggled: Option<std::path::PathBuf> = None;
         let mut file_tree_needs_loading: Option<std::path::PathBuf> = None;
+        let mut file_tree_reveal_file = None;
         let mut file_tree_close_requested = false;
         let mut file_tree_new_width: Option<f32> = None;
         let mut file_tree_context_action: Option<FileTreeContextAction> = None;
@@ -2163,10 +2164,24 @@ impl FerriteApp {
                 file_tree_close_requested = output.close_requested;
                 file_tree_new_width = output.new_width;
                 file_tree_context_action = output.context_action;
+                file_tree_reveal_file = output.reveal_file;
             }
+        } else if self.state.workspace.is_none() {
+            self.file_tree_panel.reset_active_file();
         }
 
         // Handle file tree interactions
+        if let (Some(path), Some(workspace)) = (file_tree_reveal_file, self.state.workspace_mut()) {
+            if workspace
+                .file_tree
+                .reveal_file(&path, &workspace.hidden_patterns)
+            {
+                // The newly expanded row can be scrolled into view next frame.
+                self.file_tree_panel.reset_active_file();
+                ctx.request_repaint();
+            }
+        }
+
         if let Some(file_path) = file_tree_file_clicked {
             let time = self.get_app_time();
             match self.open_file_smart_in_window(

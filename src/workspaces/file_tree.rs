@@ -208,6 +208,32 @@ impl FileTreeNode {
         true
     }
 
+    /// Load only the target's ancestors and expand them if the file is in the tree.
+    pub fn reveal_file(&mut self, target: &Path, hidden_patterns: &[String]) -> bool {
+        if self.path == target {
+            return self.is_file();
+        }
+        if !target.starts_with(&self.path) {
+            return false;
+        }
+
+        self.load_children(hidden_patterns);
+        let Some(child) = self.children_mut().and_then(|children| {
+            children
+                .iter_mut()
+                .find(|node| target.starts_with(&node.path))
+        }) else {
+            return false;
+        };
+
+        // A missing or filtered file must not open a partially matched branch.
+        if child.reveal_file(target, hidden_patterns) {
+            self.is_expanded = true;
+            return true;
+        }
+        false
+    }
+
     /// Get the file extension (lowercase) for this node.
     pub fn extension(&self) -> Option<String> {
         self.path
@@ -430,6 +456,35 @@ fn should_hide(name: &str, patterns: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_file_loads_only_matching_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let folder = root.join("my notes");
+        let nested = folder.join("drafts");
+        let file = nested.join("日本語.md");
+        let sibling = root.join("my");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(&file, "").unwrap();
+        std::fs::write(nested.join("hidden.log"), "").unwrap();
+        let patterns = ["*.log".to_string()];
+        let mut tree = scan_directory_shallow(root, &patterns);
+        tree.is_expanded = false;
+
+        assert!(!tree.reveal_file(&nested.join("hidden.log"), &patterns));
+        assert!(!tree.reveal_file(&nested.join("missing.md"), &patterns));
+        assert!(!tree.reveal_file(&nested, &patterns));
+        assert!(tree.get_expanded_paths().is_empty());
+
+        assert!(tree.reveal_file(&file, &patterns));
+        assert_eq!(
+            tree.get_expanded_paths(),
+            [root.to_path_buf(), folder, nested]
+        );
+        assert!(tree.find(&sibling).unwrap().needs_loading());
+    }
 
     #[test]
     fn test_file_tree_node_file() {

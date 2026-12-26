@@ -43,7 +43,9 @@ let output = self.file_tree_panel.show(
 );
 ```
 
-Matching is a direct `Path` equality check against `FileTreeNode::path`. Per-frame cost is O(visible rows) with trivial comparisons only — no canonicalization or tree search.
+The panel compares the active path and workspace root in the focused window with the previous selection. When either changes, a rendered file row calls `scroll_to_me(None)`, moving only as far as needed to show it. Background windows still highlight their own tabs using direct `Path` equality.
+
+If the row is hidden, `FileTreeOutput::reveal_file` asks the app to load just the directories along that path using the workspace's hidden patterns. Only a matching file expands its ancestors. The panel then scrolls on the next frame. An unchanged tab leaves manual scrolling and collapsed folders alone, even after an unsuccessful lookup.
 
 Tabs whose path is outside the workspace (or untitled tabs with `path: None`) simply match no row; no panic.
 
@@ -51,4 +53,4 @@ Tabs whose path is outside the workspace (or untitled tabs with `path: None`) si
 
 Unit test `is_active_file_row` in `src/ui/file_tree.rs` covers file vs directory, `None` path, and mismatched paths.
 
-Manual: verify hover in light and dark themes; switch tabs and confirm emphasis follows the open file.
+Open two files in distant folders, collapse one folder and switch to its tab. Confirm the folder opens and the highlighted file becomes visible. Collapse it again and scroll elsewhere. It should stay collapsed until you switch away and back. Check that keyboard focus stays in the editor.
