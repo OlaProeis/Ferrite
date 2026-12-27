@@ -2125,9 +2125,6 @@ impl FerriteApp {
         // File Tree Panel (workspace mode only) - hidden in Zen Mode
         // Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰Î“Ã²Ã‰
         let mut file_tree_file_clicked: Option<std::path::PathBuf> = None;
-        let mut file_tree_path_toggled: Option<std::path::PathBuf> = None;
-        let mut file_tree_needs_loading: Option<std::path::PathBuf> = None;
-        let mut file_tree_reveal_file = None;
         let mut file_tree_close_requested = false;
         let mut file_tree_new_width: Option<f32> = None;
         let mut file_tree_context_action: Option<FileTreeContextAction> = None;
@@ -2158,30 +2155,21 @@ impl FerriteApp {
                     self.state.settings.ferrite_accent_rgb(),
                 );
 
+                if let Some(workspace) = self.state.workspace_mut() {
+                    if self.file_tree_panel.apply_tree_actions(workspace, &output) {
+                        ctx.request_repaint();
+                    }
+                }
                 file_tree_file_clicked = output.file_clicked;
-                file_tree_path_toggled = output.path_toggled;
-                file_tree_needs_loading = output.needs_loading;
                 file_tree_close_requested = output.close_requested;
                 file_tree_new_width = output.new_width;
                 file_tree_context_action = output.context_action;
-                file_tree_reveal_file = output.reveal_file;
             }
         } else if self.state.workspace.is_none() {
             self.file_tree_panel.reset_active_file();
         }
 
         // Handle file tree interactions
-        if let (Some(path), Some(workspace)) = (file_tree_reveal_file, self.state.workspace_mut()) {
-            if workspace
-                .file_tree
-                .reveal_file(&path, &workspace.hidden_patterns)
-            {
-                // The newly expanded row can be scrolled into view next frame.
-                self.file_tree_panel.reset_active_file();
-                ctx.request_repaint();
-            }
-        }
-
         if let Some(file_path) = file_tree_file_clicked {
             let time = self.get_app_time();
             match self.open_file_smart_in_window(
@@ -2213,22 +2201,6 @@ impl FerriteApp {
                         time,
                         4.0,
                     );
-                }
-            }
-        }
-
-        // Handle lazy loading of directory children
-        if let Some(path) = file_tree_needs_loading {
-            if let Some(workspace) = self.state.workspace_mut() {
-                workspace.load_directory(&path);
-            }
-        }
-
-        if let Some(path) = file_tree_path_toggled {
-            // Toggle expand/collapse for the path
-            if let Some(workspace) = self.state.workspace_mut() {
-                if let Some(node) = workspace.file_tree.find_mut(&path) {
-                    node.is_expanded = !node.is_expanded;
                 }
             }
         }

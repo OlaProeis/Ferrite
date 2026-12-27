@@ -197,19 +197,31 @@ impl FileTreeNode {
 
     /// Load children for this directory if not already loaded.
     ///
-    /// Returns true if loading was performed, false if already loaded or not a directory.
+    /// Returns true only after a successful scan. A failed scan can be retried.
     pub fn load_children(&mut self, hidden_patterns: &[String]) -> bool {
         if !matches!(self.kind, FileTreeNodeKind::DirectoryNotLoaded) {
             return false;
         }
 
-        let children = scan_children_shallow(&self.path, hidden_patterns);
+        let Ok(children) = scan_children_shallow(&self.path, hidden_patterns) else {
+            return false;
+        };
         self.kind = FileTreeNodeKind::Directory { children };
         true
     }
 
     /// Load only the target's ancestors and expand them if the file is in the tree.
     pub fn reveal_file(&mut self, target: &Path, hidden_patterns: &[String]) -> bool {
+        self.load_file_path(target, hidden_patterns, true)
+    }
+
+    /// A refresh can check for a missing row without opening folders in a background window.
+    pub(crate) fn load_file_path(
+        &mut self,
+        target: &Path,
+        hidden_patterns: &[String],
+        expand: bool,
+    ) -> bool {
         if self.path == target {
             return self.is_file();
         }
@@ -227,11 +239,11 @@ impl FileTreeNode {
         };
 
         // A missing or filtered file must not open a partially matched branch.
-        if child.reveal_file(target, hidden_patterns) {
+        let found = child.load_file_path(target, hidden_patterns, expand);
+        if found && expand {
             self.is_expanded = true;
-            return true;
         }
-        false
+        found
     }
 
     /// Get the file extension (lowercase) for this node.
@@ -315,10 +327,8 @@ pub fn scan_directory_shallow(root: &Path, hidden_patterns: &[String]) -> FileTr
         .unwrap_or("workspace")
         .to_string();
 
-    let children = scan_children_shallow(root, hidden_patterns);
-
-    let mut node = FileTreeNode::directory(name, root.to_path_buf(), children);
-    node.is_expanded = true; // Root is always expanded
+    let mut node = FileTreeNode::directory_not_loaded(name, root.to_path_buf());
+    node.is_expanded = node.load_children(hidden_patterns);
     node
 }
 
@@ -365,15 +375,14 @@ fn scan_children_recursive(dir: &Path, hidden_patterns: &[String]) -> Vec<FileTr
 /// Scan children of a directory shallowly (no recursion).
 ///
 /// Subdirectories are marked as `DirectoryNotLoaded` for lazy loading.
-pub fn scan_children_shallow(dir: &Path, hidden_patterns: &[String]) -> Vec<FileTreeNode> {
+fn scan_children_shallow(
+    dir: &Path,
+    hidden_patterns: &[String],
+) -> std::io::Result<Vec<FileTreeNode>> {
     let mut entries: Vec<FileTreeNode> = Vec::new();
 
-    // Read directory entries
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return entries;
-    };
-
-    for entry in read_dir.flatten() {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let path = entry.path();
         let name = match entry.file_name().into_string() {
             Ok(n) => n,
@@ -401,7 +410,7 @@ pub fn scan_children_shallow(dir: &Path, hidden_patterns: &[String]) -> Vec<File
     }
 
     sort_entries(&mut entries);
-    entries
+    Ok(entries)
 }
 
 /// Sort file tree entries: directories first, then alphabetically (case-insensitive).
@@ -484,6 +493,26 @@ mod tests {
             [root.to_path_buf(), folder, nested]
         );
         assert!(tree.find(&sibling).unwrap().needs_loading());
+    }
+
+    #[test]
+    fn failed_reveal_keeps_directory_retryable_but_caches_empty_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        let mut tree = scan_directory_shallow(dir.path(), &[]);
+
+        // Simulate an unavailable directory without relying on OS permissions.
+        std::fs::remove_dir(&folder).unwrap();
+        assert!(!tree.reveal_file(&folder.join("draft.md"), &[]));
+        let node = tree.find_mut(&folder).unwrap();
+        assert!(node.needs_loading());
+        assert!(!node.is_expanded);
+
+        std::fs::create_dir(&folder).unwrap();
+        assert!(node.load_children(&[]));
+        assert!(node.children().unwrap().is_empty());
+        assert!(!node.load_children(&[]));
     }
 
     #[test]

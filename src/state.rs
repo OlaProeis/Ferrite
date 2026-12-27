@@ -5987,6 +5987,14 @@ impl AppState {
         crate::config::delete_recovery_content(tab_id);
 
         if save_as {
+            // Atomic replacement may only produce a modify event. Make sure a new
+            // workspace path also reaches the normal tree and index refresh.
+            if self.workspace.as_ref().is_some_and(|workspace| {
+                path.starts_with(&workspace.root_path) && workspace.file_tree.find(&path).is_none()
+            }) {
+                self.pending_file_events
+                    .push(WorkspaceEvent::FileCreated(path.clone()));
+            }
             self.settings.add_recent_file(path.clone());
             self.settings_dirty = true;
             // Save immediately to survive app crashes/force-kills
@@ -8204,6 +8212,32 @@ mod tests {
         state.tabs.push(tab);
         state.next_tab_id = tab_id + 1;
         (state, path, original)
+    }
+
+    #[test]
+    fn save_as_queues_a_file_tree_refresh_without_a_watcher() {
+        crate::config::with_temp_data_dir(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("workspace");
+            std::fs::create_dir(&root).unwrap();
+            let mut state = AppState::with_settings(Settings::default());
+            state.new_tab();
+            state.workspace = Some(Workspace::new(root.clone()));
+
+            let path = root.join("new.md");
+            state.save_active_tab_as(path.clone()).unwrap();
+            assert!(matches!(state.take_file_events().as_slice(),
+                [WorkspaceEvent::FileCreated(created)] if created == &path));
+            state.refresh_workspace();
+            assert!(state.workspace().unwrap().file_tree.find(&path).is_some());
+
+            state.save_active_tab().unwrap();
+            state.save_active_tab_as(path).unwrap();
+            state
+                .save_active_tab_as(dir.path().join("outside.md"))
+                .unwrap();
+            assert!(state.take_file_events().is_empty());
+        });
     }
 
     #[test]

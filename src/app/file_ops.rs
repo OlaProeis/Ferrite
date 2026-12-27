@@ -1414,6 +1414,9 @@ impl FerriteApp {
     /// Refresh the sidebar file tree and schedule a full file-index rebuild.
     pub(crate) fn refresh_workspace_tree(&mut self) {
         self.state.refresh_workspace();
+        if let Some(workspace) = self.state.workspace_mut() {
+            self.file_tree_panel.tree_refreshed(workspace);
+        }
         self.workspace_file_index.invalidate();
     }
 

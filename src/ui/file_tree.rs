@@ -13,7 +13,7 @@ use crate::ui::docked_sidebar::{self, DockedSidebarEdge};
 use crate::ui::icons::{phosphor_font, phosphor_rich_text};
 use crate::ui::phosphor_icons::{CARET_DOWN, CARET_RIGHT, FOLDER, X};
 use crate::vcs::GitFileStatus;
-use crate::workspaces::{FileTreeNode, FileTreeNodeKind};
+use crate::workspaces::{FileTreeNode, FileTreeNodeKind, Workspace};
 use eframe::egui::{self, Color32, RichText, Sense, Ui, Vec2};
 use rust_i18n::t;
 use std::collections::HashMap;
@@ -89,6 +89,8 @@ pub struct FileTreePanel {
     is_resizing: bool,
     /// Last workspace and file considered, including unsuccessful reveals.
     last_active: Option<(PathBuf, PathBuf)>,
+    /// The active row was absent when the panel requested it.
+    waiting_for_refresh: bool,
 }
 
 impl Default for FileTreePanel {
@@ -104,6 +106,7 @@ impl FileTreePanel {
             width: DEFAULT_PANEL_WIDTH,
             is_resizing: false,
             last_active: None,
+            waiting_for_refresh: false,
         }
     }
 
@@ -126,6 +129,66 @@ impl FileTreePanel {
     /// Reconsider the active row after expanding its ancestors or closing the workspace.
     pub fn reset_active_file(&mut self) {
         self.last_active = None;
+        self.waiting_for_refresh = false;
+    }
+
+    /// A Save As can change the tab before the watcher adds the file to the tree.
+    /// Only re-arm the focused window's reveal once the missing file appears.
+    pub(crate) fn tree_refreshed(&mut self, workspace: &mut Workspace) {
+        if !self.waiting_for_refresh {
+            return;
+        }
+        if let Some((root, path)) = &self.last_active {
+            if root == &workspace.root_path
+                && workspace
+                    .file_tree
+                    .load_file_path(path, &workspace.hidden_patterns, false)
+            {
+                self.reset_active_file();
+            }
+        }
+    }
+
+    /// Apply the user's toggle before revealing the active row. Return whether to repaint.
+    pub(crate) fn apply_tree_actions(
+        &mut self,
+        workspace: &mut Workspace,
+        output: &FileTreeOutput,
+    ) -> bool {
+        if let Some(path) = &output.needs_loading {
+            workspace.load_directory(path);
+        }
+        if let Some(path) = &output.path_toggled {
+            if let Some(node) = workspace.file_tree.find_mut(path) {
+                let collapsing = node.is_expanded;
+                if collapsing || !node.needs_loading() {
+                    node.toggle_expanded();
+                }
+                if collapsing
+                    && self
+                        .last_active
+                        .as_ref()
+                        .is_some_and(|(_, file)| file.starts_with(path))
+                {
+                    // An explicit collapse cancels even a reveal waiting for a refresh.
+                    self.waiting_for_refresh = false;
+                    return false;
+                }
+            }
+        }
+        let Some(path) = &output.reveal_file else {
+            return false;
+        };
+        if !workspace
+            .file_tree
+            .reveal_file(path, &workspace.hidden_patterns)
+        {
+            self.waiting_for_refresh = true;
+            return false;
+        }
+        // The newly expanded row can be scrolled into view next frame.
+        self.reset_active_file();
+        true
     }
 
     fn changed_active_file(&mut self, root: &Path, active: Option<&Path>) -> Option<PathBuf> {
@@ -141,6 +204,7 @@ impl FileTreePanel {
             return None;
         }
         self.last_active = Some((root.to_owned(), path.to_owned()));
+        self.waiting_for_refresh = false;
         Some(path.to_owned())
     }
 
@@ -435,6 +499,15 @@ impl FileTreePanel {
             if is_dir {
                 // Toggle expansion for directories
                 output.path_toggled = Some(node.path.clone());
+                if node.is_expanded
+                    && output
+                        .reveal_file
+                        .as_ref()
+                        .is_some_and(|file| file.starts_with(&node.path))
+                {
+                    // Do not scroll a descendant that will be hidden by this click.
+                    output.reveal_file = None;
+                }
 
                 // If expanding and needs loading, signal that
                 if !node.is_expanded && needs_loading {
@@ -854,6 +927,91 @@ mod tests {
         assert_eq!(request(true, active).as_deref(), active);
         assert_eq!(request(true, Some(Path::new("other/a.md"))), None);
         assert_eq!(request(true, active).as_deref(), active);
+    }
+
+    #[test]
+    fn collapse_wins_when_a_tab_switch_also_requests_a_reveal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let folder = root.join("notes");
+        let file = folder.join("new.md");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let mut workspace = Workspace::new(root.to_owned());
+        let mut panel = FileTreePanel::new();
+        let output = FileTreeOutput {
+            path_toggled: Some(root.to_owned()),
+            reveal_file: panel.changed_active_file(root, Some(&file)),
+            ..Default::default()
+        };
+        assert!(!panel.apply_tree_actions(&mut workspace, &output));
+        assert!(!workspace.file_tree.is_expanded);
+        assert!(workspace.file_tree.find(&folder).unwrap().needs_loading());
+        assert_eq!(panel.changed_active_file(root, Some(&file)), None);
+        workspace.refresh_file_tree();
+        panel.tree_refreshed(&mut workspace);
+        assert_eq!(panel.changed_active_file(root, Some(&file)), None);
+    }
+
+    #[test]
+    fn refresh_retries_a_stale_reveal_once_even_in_a_collapsed_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let folder = root.join("notes/drafts");
+        let file = folder.join("new.md");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut workspace = Workspace::new(root.to_owned());
+        let mut panel = FileTreePanel::new();
+        workspace.load_directory(&root.join("notes"));
+        workspace.load_directory(&folder);
+        std::fs::write(&file, "").unwrap();
+        let mut output = FileTreeOutput {
+            reveal_file: panel.changed_active_file(root, Some(&file)),
+            ..Default::default()
+        };
+        assert!(!panel.apply_tree_actions(&mut workspace, &output));
+        assert_eq!(panel.changed_active_file(root, Some(&file)), None);
+
+        workspace.refresh_file_tree();
+        panel.tree_refreshed(&mut workspace);
+        assert!(!workspace.file_tree.find(&folder).unwrap().is_expanded);
+        output.reveal_file = panel.changed_active_file(root, Some(&file));
+        assert_eq!(output.reveal_file.as_ref(), Some(&file));
+        assert!(panel.apply_tree_actions(&mut workspace, &output));
+        assert!(workspace.file_tree.find(&folder).unwrap().is_expanded);
+        assert_eq!(
+            panel.changed_active_file(root, Some(&file)),
+            Some(file.clone())
+        );
+
+        // A second watcher event must preserve the nested folder's state.
+        workspace.refresh_file_tree();
+        panel.tree_refreshed(&mut workspace);
+        assert!(workspace.file_tree.find(&folder).unwrap().is_expanded);
+        assert_eq!(panel.changed_active_file(root, Some(&file)), None);
+        workspace.file_tree.set_expanded(&folder, false);
+        workspace.refresh_file_tree();
+        panel.tree_refreshed(&mut workspace);
+        assert_eq!(panel.changed_active_file(root, Some(&file)), None);
+    }
+
+    #[test]
+    fn refresh_does_not_rearm_missing_or_filtered_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut workspace = Workspace::new(root.to_owned());
+        let mut panel = FileTreePanel::new();
+        std::fs::write(root.join(".hidden"), "").unwrap();
+        for file in [root.join("missing"), root.join(".hidden")] {
+            let output = FileTreeOutput {
+                reveal_file: panel.changed_active_file(root, Some(&file)),
+                ..Default::default()
+            };
+            assert!(!panel.apply_tree_actions(&mut workspace, &output));
+            workspace.refresh_file_tree();
+            panel.tree_refreshed(&mut workspace);
+            assert_eq!(panel.changed_active_file(root, Some(&file)), None);
+        }
     }
 
     #[test]

@@ -192,6 +192,8 @@ impl Workspace {
                 if node.needs_loading() {
                     node.load_children(&self.hidden_patterns);
                 }
+                // Children discovered during this pass missed the initial flag restore.
+                node.is_expanded = !node.needs_loading();
             }
         }
     }
