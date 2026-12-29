@@ -182,7 +182,7 @@ pub enum FileType {
     /// Markdown files (.md, .markdown)
     #[default]
     Markdown,
-    /// JSON files (.json)
+    /// JSON files (.json, .jsonc)
     Json,
     /// YAML files (.yaml, .yml)
     Yaml,
@@ -213,7 +213,7 @@ impl FileType {
     pub fn from_extension(ext: &str) -> Self {
         match ext.to_lowercase().as_str() {
             "md" | "markdown" => Self::Markdown,
-            "json" => Self::Json,
+            "json" | "jsonc" => Self::Json,
             "yaml" | "yml" => Self::Yaml,
             "toml" => Self::Toml,
             "csv" => Self::Csv,
@@ -7875,6 +7875,22 @@ mod tests {
             FileType::from_path(Path::new("no_extension")),
             FileType::Unknown
         );
+    }
+
+    #[test]
+    fn test_file_type_jsonc_extension_and_path() {
+        assert_eq!(FileType::from_extension("jsonc"), FileType::Json);
+        assert_eq!(FileType::from_extension("JSONC"), FileType::Json);
+        assert_eq!(FileType::from_extension("JsonC"), FileType::Json);
+        assert_eq!(
+            FileType::from_path(Path::new("opencode.jsonc")),
+            FileType::Json
+        );
+        assert_eq!(
+            FileType::from_path(Path::new("CONFIG.JSONC")),
+            FileType::Json
+        );
+        assert!(FileType::from_path(Path::new("opencode.jsonc")).is_structured());
     }
 
     #[test]

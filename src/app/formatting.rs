@@ -265,13 +265,24 @@ impl FerriteApp {
 
         let content = tab.materialize_text();
 
-        // Convert FileType to StructuredFileType
-        let structured_type = match file_type {
-            FileType::Json => crate::markdown::tree_viewer::StructuredFileType::Json,
-            FileType::Yaml => crate::markdown::tree_viewer::StructuredFileType::Yaml,
-            FileType::Toml => crate::markdown::tree_viewer::StructuredFileType::Toml,
-            _ => return,
+        let Some(structured_type) = structured_type_for_tab(tab.path.as_deref(), file_type) else {
+            return;
         };
+
+        if structured_type.is_read_only() {
+            let time = self.get_app_time();
+            self.state.show_toast(
+                t!(
+                    "notification.format_failed",
+                    error = "JSONC formatting is disabled to preserve comments"
+                )
+                .to_string(),
+                time,
+                3.0,
+            );
+            info!("Skipped formatting JSONC document to preserve comments");
+            return;
+        }
 
         // Parse and reserialize to format
         match parse_structured_content(&content, structured_type) {
@@ -344,12 +355,8 @@ impl FerriteApp {
 
         let content = tab.materialize_text();
 
-        // Convert FileType to StructuredFileType
-        let structured_type = match file_type {
-            FileType::Json => crate::markdown::tree_viewer::StructuredFileType::Json,
-            FileType::Yaml => crate::markdown::tree_viewer::StructuredFileType::Yaml,
-            FileType::Toml => crate::markdown::tree_viewer::StructuredFileType::Toml,
-            _ => return,
+        let Some(structured_type) = structured_type_for_tab(tab.path.as_deref(), file_type) else {
+            return;
         };
 
         // Try to parse to validate
@@ -359,13 +366,13 @@ impl FerriteApp {
                 self.state.show_toast(
                     t!(
                         "notification.valid_syntax",
-                        file_type = file_type.display_name()
+                        file_type = structured_type.display_name()
                     )
                     .to_string(),
                     time,
                     2.0,
                 );
-                info!("{} document is valid", file_type.display_name());
+                info!("{} document is valid", structured_type.display_name());
             }
             Err(e) => {
                 let time = self.get_app_time();
@@ -374,8 +381,65 @@ impl FerriteApp {
                     time,
                     4.0,
                 );
-                warn!("{} validation failed: {}", file_type.display_name(), e);
+                warn!(
+                    "{} validation failed: {}",
+                    structured_type.display_name(),
+                    e
+                );
             }
         }
+    }
+}
+
+/// Resolve the structured format for a tab, distinguishing `.jsonc` from strict `.json` via path.
+fn structured_type_for_tab(
+    path: Option<&std::path::Path>,
+    file_type: FileType,
+) -> Option<crate::markdown::tree_viewer::StructuredFileType> {
+    use crate::markdown::tree_viewer::{get_structured_file_type, StructuredFileType};
+
+    if let Some(st) = path.and_then(get_structured_file_type) {
+        return Some(st);
+    }
+
+    match file_type {
+        FileType::Json => Some(StructuredFileType::Json),
+        FileType::Yaml => Some(StructuredFileType::Yaml),
+        FileType::Toml => Some(StructuredFileType::Toml),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::tree_viewer::{parse_structured_content, StructuredFileType};
+    use std::path::Path;
+
+    #[test]
+    fn test_structured_type_for_tab_distinguishes_jsonc_and_json() {
+        assert_eq!(
+            structured_type_for_tab(Some(Path::new("opencode.jsonc")), FileType::Json),
+            Some(StructuredFileType::Jsonc)
+        );
+        assert_eq!(
+            structured_type_for_tab(Some(Path::new("OPENCODE.JSONC")), FileType::Json),
+            Some(StructuredFileType::Jsonc)
+        );
+        assert_eq!(
+            structured_type_for_tab(Some(Path::new("config.json")), FileType::Json),
+            Some(StructuredFileType::Json)
+        );
+        assert_eq!(
+            structured_type_for_tab(None, FileType::Json),
+            Some(StructuredFileType::Json)
+        );
+        assert!(StructuredFileType::Jsonc.is_read_only());
+        assert!(!StructuredFileType::Json.is_read_only());
+        assert!(parse_structured_content(
+            "// comment\n{\"a\": 1,}",
+            structured_type_for_tab(Some(Path::new("opencode.jsonc")), FileType::Json).unwrap()
+        )
+        .is_ok());
     }
 }

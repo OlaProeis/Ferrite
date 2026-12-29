@@ -259,6 +259,7 @@ impl SearchPanel {
                     | "rs"
                     | "toml"
                     | "json"
+                    | "jsonc"
                     | "yaml"
                     | "yml"
                     | "js"
@@ -964,5 +965,26 @@ mod tests {
             .take(m.match_len)
             .collect();
         assert_eq!(matched, "query");
+    }
+
+    #[test]
+    fn test_search_includes_jsonc_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lower = dir.path().join("opencode.jsonc");
+        let upper = dir.path().join("UPPER.JSONC");
+        std::fs::write(&lower, "// config\n{\"provider\": \"opencode\",}\n").expect("write");
+        std::fs::write(&upper, "{\"provider\": \"opencode\"}\n").expect("write");
+
+        let mut panel = SearchPanel::new();
+        panel.query = "opencode".to_string();
+        panel.case_sensitive = true;
+        panel.search(&[lower, upper], &[]);
+
+        let results = panel.results_for_test();
+        assert_eq!(
+            results.len(),
+            2,
+            "both .jsonc and .JSONC should be searched"
+        );
     }
 }
