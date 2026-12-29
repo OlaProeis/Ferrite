@@ -1995,20 +1995,7 @@ impl FerriteApp {
                 if Self::is_supported_image(&path) {
                     images.push(path);
                 } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    if matches!(
-                        ext.to_lowercase().as_str(),
-                        "md" | "markdown"
-                            | "mdown"
-                            | "mkd"
-                            | "mkdn"
-                            | "txt"
-                            | "csv"
-                            | "tsv"
-                            | "json"
-                            | "yaml"
-                            | "yml"
-                            | "toml"
-                    ) {
+                    if is_supported_dropped_document_ext(ext) {
                         documents.push(path);
                     }
                 }
@@ -2997,4 +2984,32 @@ mod file_watcher_tests {
             "external v2"
         );
     }
+
+    #[test]
+    fn dropped_document_ext_includes_jsonc() {
+        use super::is_supported_dropped_document_ext;
+
+        assert!(is_supported_dropped_document_ext("json"));
+        assert!(is_supported_dropped_document_ext("jsonc"));
+        assert!(is_supported_dropped_document_ext("JSONC"));
+        assert!(!is_supported_dropped_document_ext("exe"));
+    }
+}
+
+fn is_supported_dropped_document_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_lowercase().as_str(),
+        "md" | "markdown"
+            | "mdown"
+            | "mkd"
+            | "mkdn"
+            | "txt"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "jsonc"
+            | "yaml"
+            | "yml"
+            | "toml"
+    )
 }

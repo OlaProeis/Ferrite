@@ -350,7 +350,7 @@ impl SyntaxHighlighter {
             "scss" => "scss",
             "sass" => "sass",
             "less" => "less",
-            "json" => "json",
+            "json" | "jsonc" => "json",
             "yaml" | "yml" => "yaml",
             "toml" => "toml",
             "xml" => "xml",
@@ -746,7 +746,7 @@ pub fn language_from_path(path: &std::path::Path) -> Option<String> {
         "scss" => "scss",
         "sass" => "sass",
         "less" => "less",
-        "json" => "json",
+        "json" | "jsonc" => "json",
         "yaml" | "yml" => "yaml",
         "toml" => "toml",
         "xml" => "xml",
@@ -1208,5 +1208,29 @@ mod tests {
 
         let fg = highlighter.get_theme_foreground(theme, true);
         assert!(fg.is_some());
+    }
+
+    #[test]
+    fn test_jsonc_syntax_highlighting() {
+        use std::path::Path;
+
+        assert_eq!(
+            language_from_path(Path::new("opencode.jsonc")).as_deref(),
+            Some("json")
+        );
+        assert_eq!(
+            language_from_path(Path::new("CONFIG.JSONC")).as_deref(),
+            Some("json")
+        );
+        assert!(can_highlight_file(Path::new("opencode.jsonc")));
+
+        let highlighter = SyntaxHighlighter::new();
+        let json_syntax = highlighter
+            .find_syntax_for_language("json")
+            .expect("json syntax");
+        let jsonc_syntax = highlighter
+            .find_syntax_for_language("jsonc")
+            .expect("jsonc syntax should resolve to json");
+        assert_eq!(jsonc_syntax.name, json_syntax.name);
     }
 }

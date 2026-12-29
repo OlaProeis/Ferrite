@@ -29,7 +29,7 @@ pub fn file_icon_for_extension(ext: Option<&str>) -> &'static str {
         Some("py") => FILE_PY,
         Some("html" | "htm") => FILE_HTML,
         Some("css" | "scss" | "sass") => FILE_CSS,
-        Some("json") => FILE_CODE,
+        Some("json" | "jsonc") => FILE_CODE,
         Some("yaml" | "yml" | "toml") => FILE_CODE,
         Some("xml") => FILE_CODE,
         Some("gitignore" | "env") => WRENCH,

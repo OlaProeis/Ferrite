@@ -39,7 +39,7 @@ pub fn detect_lsp_server_for_path(path: &Path) -> Option<LspServerSpec> {
             "typescript-language-server",
             ["--stdio"],
         )),
-        "json" => Some(LspServerSpec::new(
+        "json" | "jsonc" => Some(LspServerSpec::new(
             "vscode-json-language-server",
             ["--stdio"],
         )),
@@ -113,5 +113,15 @@ mod tests {
     #[test]
     fn unknown_ext_returns_none() {
         assert!(detect_lsp_server_for_path(Path::new("readme.md")).is_none());
+    }
+
+    #[test]
+    fn jsonc_maps_to_json_language_server() {
+        let lower = detect_lsp_server_for_path(Path::new("opencode.jsonc"))
+            .expect("jsonc should map to JSON language server");
+        assert_eq!(lower.program, "vscode-json-language-server");
+        let upper = detect_lsp_server_for_path(Path::new("OPENCODE.JSONC"))
+            .expect("JSONC should map case-insensitively");
+        assert_eq!(upper.program, "vscode-json-language-server");
     }
 }

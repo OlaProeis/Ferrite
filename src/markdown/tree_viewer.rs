@@ -43,6 +43,7 @@ fn blake3_content_hash(content: &str) -> [u8; 32] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StructuredFileType {
     Json,
+    Jsonc,
     Yaml,
     Toml,
 }
@@ -52,6 +53,7 @@ impl StructuredFileType {
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext.to_lowercase().as_str() {
             "json" => Some(Self::Json),
+            "jsonc" => Some(Self::Jsonc),
             "yaml" | "yml" => Some(Self::Yaml),
             "toml" => Some(Self::Toml),
             _ => None,
@@ -62,9 +64,15 @@ impl StructuredFileType {
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::Json => "JSON",
+            Self::Jsonc => "JSONC",
             Self::Yaml => "YAML",
             Self::Toml => "TOML",
         }
+    }
+
+    /// Returns true if re-serializing the parsed tree would lose source content (e.g. JSONC comments).
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, Self::Jsonc)
     }
 }
 
@@ -231,9 +239,157 @@ pub fn parse_structured_content(
 ) -> Result<TreeNode, ParseError> {
     match file_type {
         StructuredFileType::Json => parse_json(content),
+        StructuredFileType::Jsonc => parse_jsonc(content),
         StructuredFileType::Yaml => parse_yaml(content),
         StructuredFileType::Toml => parse_toml(content),
     }
+}
+
+/// Strip `//` line comments and `/* ... */` block comments from JSONC while respecting
+/// string literals and escape sequences. Replaced comment characters become spaces while
+/// `\r` and `\n` are preserved so downstream parse error line numbers stay accurate.
+fn strip_jsonc_comments(content: &str) -> Result<String, ParseError> {
+    let mut out = String::with_capacity(content.len());
+    let mut chars = content.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut line = 1usize;
+
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if c == '\n' {
+                line += 1;
+            }
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            continue;
+        }
+
+        if c == '/' {
+            match chars.peek() {
+                Some('/') => {
+                    chars.next();
+                    out.push(' ');
+                    out.push(' ');
+                    while let Some(&next) = chars.peek() {
+                        if next == '\n' || next == '\r' {
+                            break;
+                        }
+                        chars.next();
+                        out.push(' ');
+                    }
+                    continue;
+                }
+                Some('*') => {
+                    let start_line = line;
+                    chars.next();
+                    out.push(' ');
+                    out.push(' ');
+                    let mut closed = false;
+                    while let Some(bc) = chars.next() {
+                        if bc == '\n' {
+                            line += 1;
+                            out.push('\n');
+                        } else if bc == '\r' {
+                            out.push('\r');
+                        } else if bc == '*' && chars.peek() == Some(&'/') {
+                            chars.next();
+                            out.push(' ');
+                            out.push(' ');
+                            closed = true;
+                            break;
+                        } else {
+                            out.push(' ');
+                        }
+                    }
+                    if !closed {
+                        return Err(ParseError {
+                            message: "Unterminated block comment".to_string(),
+                            line: Some(start_line),
+                        });
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        if c == '\n' {
+            line += 1;
+        }
+        out.push(c);
+    }
+
+    Ok(out)
+}
+
+/// Replace trailing commas before `]` or `}` outside string literals with spaces,
+/// keeping newlines intact and leaving invalid leading/duplicate commas untouched.
+fn strip_trailing_commas(content: &str) -> String {
+    let bytes = content.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut last_non_ws: Option<u8> = None;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+                last_non_ws = Some(b'"');
+            }
+            continue;
+        }
+
+        if b == b'"' {
+            in_string = true;
+            out.push(b);
+            continue;
+        }
+
+        if b == b',' && !matches!(last_non_ws, None | Some(b'[') | Some(b'{') | Some(b',')) {
+            let next_non_ws = bytes[i + 1..]
+                .iter()
+                .copied()
+                .find(|c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n'));
+            if matches!(next_non_ws, Some(b']') | Some(b'}')) {
+                out.push(b' ');
+                continue;
+            }
+        }
+
+        if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            last_non_ws = Some(b);
+        }
+        out.push(b);
+    }
+
+    // Only ASCII `,` bytes are replaced with ASCII ` `, so UTF-8 validity is preserved.
+    String::from_utf8(out).expect("UTF-8 validity preserved")
+}
+
+/// Parse JSONC content (JSON with `//` / `/* */` comments and trailing commas).
+fn parse_jsonc(content: &str) -> Result<TreeNode, ParseError> {
+    let without_comments = strip_jsonc_comments(content)?;
+    let cleaned = strip_trailing_commas(&without_comments);
+    parse_json(&cleaned)
 }
 
 /// Parse JSON content.
@@ -352,6 +508,9 @@ fn toml_to_tree(value: &toml::Value) -> TreeNode {
 pub fn serialize_tree(root: &TreeNode, file_type: StructuredFileType) -> Result<String, String> {
     match file_type {
         StructuredFileType::Json => serialize_to_json(root),
+        StructuredFileType::Jsonc => {
+            Err("Serializing JSONC is disabled to preserve comments".to_string())
+        }
         StructuredFileType::Yaml => serialize_to_yaml(root),
         StructuredFileType::Toml => serialize_to_toml(root),
     }
@@ -666,14 +825,12 @@ impl<'a> TreeViewer<'a> {
     }
 
     pub fn show(mut self, ui: &mut Ui) -> TreeViewerOutput {
+        let effective_locked = self.preview_locked || self.file_type.is_read_only();
         ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                crate::markdown::preview_locked_temp_id(),
-                self.preview_locked,
-            );
+            d.insert_temp(crate::markdown::preview_locked_temp_id(), effective_locked);
         });
 
-        if self.preview_locked && self.state.editing_path.is_some() {
+        if effective_locked && self.state.editing_path.is_some() {
             self.state.cancel_editing();
         }
 
@@ -758,7 +915,7 @@ impl<'a> TreeViewer<'a> {
         } else if let Some(mut tree) = self.state.cached_tree.take() {
             let tree_output = self.show_tree_view(ui, &mut tree, &colors);
             output.scroll_offset = tree_output.scroll_offset;
-            if tree_output.changed {
+            if tree_output.changed && !self.file_type.is_read_only() {
                 match serialize_tree(&tree, self.file_type) {
                     Ok(new_content) => {
                         *self.content = new_content.clone();
@@ -1345,5 +1502,133 @@ enabled = true
         let a = blake3_content_hash("{\"x\":1}");
         assert_eq!(a, blake3_content_hash("{\"x\":1}"));
         assert_ne!(a, blake3_content_hash("{\"x\":2}"));
+    }
+
+    #[test]
+    fn test_jsonc_file_type_detection() {
+        use std::path::Path;
+
+        assert!(StructuredFileType::from_extension("jsonc").is_some());
+        assert!(StructuredFileType::from_extension("JSONC").is_some());
+        assert!(StructuredFileType::from_extension("JsonC").is_some());
+        assert!(is_structured_file(Path::new("opencode.jsonc")));
+        assert!(is_structured_file(Path::new("OPENCODE.JSONC")));
+        assert!(get_structured_file_type(Path::new("opencode.jsonc")).is_some());
+    }
+
+    #[test]
+    fn test_parse_jsonc_comments_and_trailing_commas() {
+        use std::path::Path;
+
+        let file_type = get_structured_file_type(Path::new("opencode.jsonc"))
+            .expect("jsonc should be recognized as structured");
+        let jsonc = r#"{
+            // Line comment before key
+            "url": "https://example.com/a//b/*c*/",
+            /* Block comment
+               spanning multiple lines */
+            "escaped": "quote \" // not a comment",
+            "backslash": "ends with \\", // real comment after escaped backslash
+            "comma_in_str": "keep, }",
+            "list": [
+                1, // inline comment
+                2, /* inline block comment */
+            ],
+            "nested": {
+                "enabled": true,
+            },
+        }"#;
+
+        let tree = parse_structured_content(jsonc, file_type)
+            .expect("JSONC with comments and trailing commas should parse");
+        let TreeNode::Object(obj) = tree else {
+            panic!("Expected root object");
+        };
+        assert_eq!(obj.len(), 6);
+        let find = |key: &str| obj.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        assert!(matches!(
+            find("url"),
+            Some(TreeNode::String(s)) if s == "https://example.com/a//b/*c*/"
+        ));
+        assert!(matches!(
+            find("escaped"),
+            Some(TreeNode::String(s)) if s == "quote \" // not a comment"
+        ));
+        assert!(matches!(
+            find("backslash"),
+            Some(TreeNode::String(s)) if s == "ends with \\"
+        ));
+        assert!(matches!(
+            find("comma_in_str"),
+            Some(TreeNode::String(s)) if s == "keep, }"
+        ));
+        assert!(matches!(
+            find("list"),
+            Some(TreeNode::Array(items)) if items.len() == 2
+        ));
+    }
+
+    #[test]
+    fn test_parse_jsonc_preserves_error_line_numbers() {
+        use std::path::Path;
+
+        let file_type = get_structured_file_type(Path::new("config.jsonc"))
+            .expect("jsonc should be recognized as structured");
+        let invalid_jsonc = concat!(
+            "// line 1 comment\n",
+            "{\n",
+            "  /* line 3\n",
+            "     line 4 */\n",
+            "  \"ok\": 1,\n",
+            "  \"bad\": invalid_value\n",
+            "}\n",
+        );
+
+        let err = parse_structured_content(invalid_jsonc, file_type)
+            .expect_err("invalid JSONC should return parse error");
+        assert_eq!(
+            err.line,
+            Some(6),
+            "error line number should be preserved across stripped comments, got: {:?}",
+            err
+        );
+
+        // Unterminated block comment must fail on the opening line
+        let unterminated = "{\n  /* unclosed\n  \"a\": 1\n}";
+        let err = parse_structured_content(unterminated, file_type)
+            .expect_err("unterminated block comment should fail");
+        assert_eq!(err.line, Some(2));
+
+        // Invalid commas (not trailing commas after a value) must still fail
+        assert!(parse_structured_content("[,]", file_type).is_err());
+        assert!(parse_structured_content("{,}", file_type).is_err());
+        assert!(parse_structured_content("[1, ,]", file_type).is_err());
+    }
+
+    #[test]
+    fn test_plain_json_remains_strict() {
+        assert!(
+            parse_structured_content("// comment\n{\"a\": 1}", StructuredFileType::Json).is_err()
+        );
+        assert!(
+            parse_structured_content("/* comment */ {\"a\": 1}", StructuredFileType::Json).is_err()
+        );
+        assert!(parse_structured_content("{\"a\": 1,}", StructuredFileType::Json).is_err());
+    }
+
+    #[test]
+    fn test_serialize_tree_rejects_jsonc_to_preserve_comments() {
+        use std::path::Path;
+
+        let file_type = get_structured_file_type(Path::new("opencode.jsonc"))
+            .expect("jsonc should be recognized as structured");
+        let tree = parse_structured_content("// keep this comment\n{\"a\": 1,}", file_type)
+            .expect("parse jsonc");
+        assert!(
+            serialize_tree(&tree, file_type).is_err(),
+            "serializing JSONC must be refused so comments are not silently dropped"
+        );
+        assert!(file_type.is_read_only());
+        assert!(!StructuredFileType::Json.is_read_only());
     }
 }

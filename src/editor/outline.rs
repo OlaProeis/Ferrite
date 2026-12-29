@@ -1714,4 +1714,16 @@ The end."#;
             assert_eq!(a.content_type, b.content_type);
         }
     }
+
+    #[test]
+    fn test_extract_outline_for_jsonc_file() {
+        let jsonc = "// header\n{\"model\": \"claude\", \"nested\": {\"a\": 1,},}\n";
+        let outline = extract_outline_for_file(jsonc, Some(Path::new("opencode.jsonc")));
+        match outline.outline_type {
+            OutlineType::Structured(stats) => {
+                assert!(stats.parse_success, "JSONC outline parse should succeed");
+            }
+            other => panic!("expected Structured outline for .jsonc, got {:?}", other),
+        }
+    }
 }

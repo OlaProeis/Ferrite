@@ -76,6 +76,7 @@ pub fn language_id_for_path(path: &std::path::Path) -> &'static str {
             "ts" | "tsx" => "typescript",
             "js" | "jsx" | "mjs" | "cjs" => "javascript",
             "json" => "json",
+            "jsonc" => "jsonc",
             "css" | "scss" | "less" => "css",
             "html" | "htm" => "html",
             "c" | "h" => "c",
@@ -86,5 +87,18 @@ pub fn language_id_for_path(path: &std::path::Path) -> &'static str {
             _ => "plaintext",
         },
         None => "plaintext",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn language_id_maps_json_and_jsonc() {
+        assert_eq!(language_id_for_path(Path::new("config.json")), "json");
+        assert_eq!(language_id_for_path(Path::new("opencode.jsonc")), "jsonc");
+        assert_eq!(language_id_for_path(Path::new("OPENCODE.JSONC")), "jsonc");
     }
 }
